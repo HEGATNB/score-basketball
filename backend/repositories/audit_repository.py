@@ -8,26 +8,6 @@ from datetime import datetime
 class AuditRepository(BaseRepository):
     """Репозиторий для работы с таблицей audit_logs"""
 
-    def __init__(self, db: Session):
-        super().__init__(db)
-        self._create_table_if_not_exists()
-
-    def _create_table_if_not_exists(self):
-        query = """
-            CREATE TABLE IF NOT EXISTS audit_logs (
-                id SERIAL PRIMARY KEY,
-                user_id INTEGER,
-                action VARCHAR(50),
-                entity VARCHAR(50),
-                entity_id INTEGER,
-                details TEXT,
-                ip_address VARCHAR(45),
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """
-        self._execute(query)
-        self.db.commit()
-
     def create(self, user_id: int, action: str, entity: str = None,
                entity_id: int = None, details: Any = None, ip_address: str = None) -> Dict[str, Any]:
         details_json = json.dumps(details, ensure_ascii=False) if details else None

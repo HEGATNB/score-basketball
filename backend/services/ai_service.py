@@ -6,6 +6,7 @@ import pickle
 import os
 from datetime import datetime, timedelta
 import sys
+from threading import Lock
 from typing import List, Dict, Any, Optional
 import asyncio
 import json
@@ -16,7 +17,7 @@ from repositories.prediction_repository import PredictionRepository
 from repositories.game_repository import GameRepository
 from repositories.team_repository import TeamRepository
 from config import config
-from services.model_artifacts import model_version
+from services.model_artifacts import active_model_directory, model_version
 from services.statistical_prediction import statistical_probability
 
 MODEL_DIR = config.MODEL_DIR
@@ -29,27 +30,41 @@ _ARTIFACTS = {
     "loaded": False,
     "model": None,
     "version": None,
+    "directory": None,
+    "teams": None,
     "scaler": None,       # устаревший единый scaler.pkl (fallback)
     "scaler_home": None,  # текущий формат обучения: раздельные scaler
     "scaler_away": None,
     "team_emas": {},
 }
-
-# DDL predictions выполняется один раз на процесс, а не на каждый запрос.
-_PREDICTIONS_TABLE_CREATED = False
+_ARTIFACT_LOCK = Lock()
 
 
-def _load_artifacts_once(force=False):
+def get_model_artifacts(force=False):
+    with _ARTIFACT_LOCK:
+        _load_artifacts(force)
+        return _ARTIFACTS
+
+
+def _load_artifacts(force):
     global _ARTIFACTS
-    if _ARTIFACTS["loaded"] and not force:
+    try:
+        directory = active_model_directory(MODEL_DIR)
+    except (OSError, ValueError):
         return
-    artifacts = {"loaded": True, "model": None, "version": None, "scaler": None, "scaler_home": None, "scaler_away": None, "team_emas": {}}
+    if _ARTIFACTS["loaded"] and _ARTIFACTS["directory"] == directory and not force:
+        return
+    artifacts = {
+        "loaded": True, "model": None, "version": None, "directory": directory, "teams": None,
+        "scaler": None, "scaler_home": None, "scaler_away": None, "team_emas": {},
+    }
 
-    model_path = os.path.join(MODEL_DIR, "model.h5")
-    scaler_path = os.path.join(MODEL_DIR, "scaler.pkl")
-    scaler_home_path = os.path.join(MODEL_DIR, "scaler_home.pkl")
-    scaler_away_path = os.path.join(MODEL_DIR, "scaler_away.pkl")
-    emas_path = os.path.join(MODEL_DIR, "team_emas.pkl")
+    model_path = directory / "model.h5"
+    scaler_path = directory / "scaler.pkl"
+    scaler_home_path = directory / "scaler_home.pkl"
+    scaler_away_path = directory / "scaler_away.pkl"
+    emas_path = directory / "team_emas.pkl"
+    teams_path = directory / "teams.csv"
 
     if not os.path.exists(model_path):
         if not _ARTIFACTS["loaded"]:
@@ -76,18 +91,19 @@ def _load_artifacts_once(force=False):
 
         with open(emas_path, "rb") as f:
             artifacts["team_emas"] = pickle.load(f)
+        if teams_path.is_file():
+            artifacts["teams"] = pd.read_csv(teams_path, dtype={"team_id": str})
 
         artifacts["version"] = model_version(model_path)
         _ARTIFACTS = artifacts
         print("AI Service: модель загружена")
     except Exception as e:
         if not _ARTIFACTS["loaded"]:
-            _ARTIFACTS["loaded"] = True
+            _ARTIFACTS = artifacts | {"model": None, "version": None}
         print(f"AI Service: ошибка загрузки модели: {e}")
 
 def reload_prediction_artifacts():
-    _load_artifacts_once(force=True)
-    return _ARTIFACTS["version"]
+    return get_model_artifacts(force=True)["version"]
 
 class AIService:
     def __init__(self, db: Session):
@@ -106,45 +122,13 @@ class AIService:
             "paceAdvantage": 0.05
         }
 
-        # Модель и scaler разделяются между запросами; DDL выполняется один раз.
-        _load_artifacts_once()
-        self.model = _ARTIFACTS["model"]
-        self.model_version = _ARTIFACTS["version"]
-        self.scaler = _ARTIFACTS["scaler"]
-        self.scaler_home = _ARTIFACTS["scaler_home"]
-        self.scaler_away = _ARTIFACTS["scaler_away"]
-        self.team_emas = _ARTIFACTS["team_emas"]
-
-        self._ensure_predictions_table()
-
-    def _ensure_predictions_table(self):
-        global _PREDICTIONS_TABLE_CREATED
-        if _PREDICTIONS_TABLE_CREATED:
-            return
-        try:
-            self.db.execute(text("""
-                CREATE TABLE IF NOT EXISTS predictions (
-                    id SERIAL PRIMARY KEY,
-                    user_id INTEGER REFERENCES users(id),
-                    team1_id INTEGER,
-                    team2_id INTEGER,
-                    probability_team1 FLOAT,
-                    probability_team2 FLOAT,
-                    expected_score_team1 INTEGER,
-                    expected_score_team2 INTEGER,
-                    confidence FLOAT,
-                    model_version VARCHAR(50),
-                    features JSONB,
-                    game_id TEXT,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """))
-            self.db.commit()
-            _PREDICTIONS_TABLE_CREATED = True
-            print("Таблица predictions создана/проверена в PostgreSQL")
-        except Exception as e:
-            print(f"Ошибка при создании таблицы predictions: {e}")
-            self.db.rollback()
+        artifacts = get_model_artifacts()
+        self.model = artifacts["model"]
+        self.model_version = artifacts["version"]
+        self.scaler = artifacts["scaler"]
+        self.scaler_home = artifacts["scaler_home"]
+        self.scaler_away = artifacts["scaler_away"]
+        self.team_emas = artifacts["team_emas"]
 
     def _scale(self, home_feat, away_feat):
         """Масштабирует признаки так же, как при обучении модели.

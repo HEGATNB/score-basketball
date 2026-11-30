@@ -39,6 +39,8 @@ services:
       - DB_HOST=host.docker.internal
       - REDIS_HOST=redis
       - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD before starting Compose}
+      - SCORE_RUN_SCHEDULER=0
+      - WEB_CONCURRENCY=${SCORE_WEB_WORKERS:-2}
     depends_on:
       - redis
     volumes:
@@ -53,6 +55,26 @@ services:
     dns:
       - 8.8.8.8
       - 1.1.1.1
+
+  scheduler:
+    build: ./backend
+    command: ["python", "-m", "scheduler_worker"]
+    env_file:
+      - ./backend/env
+    environment:
+      - DB_HOST=host.docker.internal
+      - REDIS_HOST=redis
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD before starting Compose}
+      - SCORE_RUN_SCHEDULER=1
+    depends_on:
+      - redis
+    volumes:
+      - backend_models:/app/models
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    networks:
+      - app_network
 
 networks:
   app_network:

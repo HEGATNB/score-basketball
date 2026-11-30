@@ -30,18 +30,20 @@ BEGIN;
 --    одинаковые строки. Удаляется лишняя копия, остаётся одна строка на game_id.
 -- ---------------------------------------------------------------------------
 DELETE FROM game a USING game b
-WHERE a.ctid > b.ctid AND a.game_id = b.game_id;
+WHERE a.ctid > b.ctid
+  AND a.game_id = b.game_id
+  AND to_jsonb(a) = to_jsonb(b);
 
 DO $$
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_indexes
-        WHERE schemaname = 'public' AND tablename = 'game' AND indexname = 'idx_game_game_id_unique'
+    IF EXISTS (
+        SELECT 1 FROM game WHERE game_id IS NOT NULL GROUP BY game_id HAVING COUNT(*) > 1
     ) THEN
-        CREATE UNIQUE INDEX idx_game_game_id_unique ON game (game_id);
+        RAISE EXCEPTION 'Conflicting rows share a game_id. Review the records before adding the unique index.';
     END IF;
 END $$;
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_game_game_id_unique ON game (game_id);
 -- ---------------------------------------------------------------------------
 -- 2. Матчи: история команды (домашняя / гостевая сторона)
 --    game_repository.get_team_history фильтрует по team_id_home OR team_id_away,

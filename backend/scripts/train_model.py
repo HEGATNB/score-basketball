@@ -13,9 +13,10 @@ import sys
 import time
 import json
 from pathlib import Path
+from uuid import uuid4
 from dotenv import load_dotenv
 from config import config
-from services.model_artifacts import model_version
+from services.model_artifacts import model_version, publish_model_directory
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 env_path = BASE_DIR / 'env'
@@ -100,26 +101,6 @@ def save_model_metrics_to_db(
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-
-        # Создаем таблицу, если её нет
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS model_metrics (
-                id SERIAL PRIMARY KEY,
-                model_version VARCHAR(50) NOT NULL,
-                training_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                training_games_count INTEGER,
-                accuracy FLOAT,
-                loss FLOAT,
-                validation_accuracy FLOAT,
-                validation_loss FLOAT,
-                features_count INTEGER,
-                training_duration_seconds FLOAT,
-                status VARCHAR(20) DEFAULT 'completed',
-                error_message TEXT,
-                metadata JSONB
-            )
-        """)
-        conn.commit()
 
         # Подготавливаем метаданные
         if metadata is None:
@@ -539,10 +520,12 @@ def train_model():
 
         # Сохраняем модель и артефакты
 
-        model_path = os.path.join(MODEL_DIR, "model.h5")
-        scaler_home_path = os.path.join(MODEL_DIR, "scaler_home.pkl")
-        scaler_away_path = os.path.join(MODEL_DIR, "scaler_away.pkl")
-        emas_path = os.path.join(MODEL_DIR, "team_emas.pkl")
+        release = Path(MODEL_DIR) / f"release-{uuid4().hex}"
+        release.mkdir()
+        model_path = release / "model.h5"
+        scaler_home_path = release / "scaler_home.pkl"
+        scaler_away_path = release / "scaler_away.pkl"
+        emas_path = release / "team_emas.pkl"
 
         model.save(model_path)
         with open(scaler_home_path, "wb") as f:
@@ -565,8 +548,9 @@ def train_model():
         """, conn)
         conn.close()
 
-        teams_path = os.path.join(MODEL_DIR, "teams.csv")
+        teams_path = release / "teams.csv"
         teams_df.to_csv(teams_path, index=False)
+        publish_model_directory(MODEL_DIR, release)
 
         # Вычисляем длительность обучения
 

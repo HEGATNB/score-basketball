@@ -25,9 +25,9 @@ def build_report(db, import_status):
     }
     report["finishedGames"] = db.execute(text("""
         SELECT COUNT(*) FROM game
-        WHERE CAST(NULLIF(CAST(game_date AS TEXT), '') AS timestamp) >= :date
+        WHERE game_date >= :date
           AND pts_home > 0 AND pts_away > 0 AND pts_home <> pts_away
-    """), {"date": start.replace(tzinfo=None)}).scalar()
+    """), {"date": start}).scalar()
 
     if db.execute(text("SELECT to_regclass('audit_logs')")).scalar():
         rows = db.execute(text("""

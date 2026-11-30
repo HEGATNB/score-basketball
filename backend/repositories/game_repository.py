@@ -37,7 +37,7 @@ class GameRepository(BaseRepository):
         elif status_filter == "scheduled":
             query += """
                 AND (g.pts_home IS NULL OR g.pts_away IS NULL)
-                AND CAST(NULLIF(CAST(g.game_date AS TEXT), '') AS timestamp) >= (now() AT TIME ZONE 'UTC')
+                AND g.game_date >= now()
             """
 
         direction = "ASC" if status_filter == "scheduled" else "DESC"

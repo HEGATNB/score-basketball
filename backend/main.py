@@ -3,27 +3,16 @@ from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Query, Req
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import numpy as np
-import pandas as pd
-import pickle
-import os
 import asyncio
 from datetime import datetime
-from typing import Optional
 from pathlib import Path
 from controllers import auth, teams, matches, predictions, players, home, live
-from database import engine, Base, get_db
-from sqlalchemy.orm import Session
-from scheduler import data_updater
+from scheduler import DAILY_IMPORT_TIME_UTC, WEEKLY_RETRAIN_TIME_UTC, data_updater
 from services.model_metrics_service import ModelMetricsService
 from config import config
 from middleware.auth import require_admin_or_operator
+from services.ai_service import get_model_artifacts
 from services.csv_export import csv_attachment
-import atexit
-
-try:
-    from tensorflow.keras.models import load_model
-except Exception:
-    load_model = None
 
 # В production скрываем автоматическую документацию (/docs, /openapi.json),
 # чтобы не раскрывать схему API и эндпоинты публично.
@@ -48,19 +37,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Переменные для нейросети
-
-model = None
-scaler = None              # Устаревший артефакт с одним scaler от прежней версии обучения
-scaler_home = None         # Текущая версия: отдельный scaler для признаков хозяев
-scaler_away = None         # Текущая версия: отдельный scaler для признаков гостей
-team_emas = {}
-teams_df = None
-STATS = ['pts', 'reb', 'ast', 'stl', 'blk', 'tov', 'pf', 'fg_pct', 'fg3_pct', 'ft_pct']
-MODEL_DIR = config.MODEL_DIR
-
-
-
 class NeuralPredictionRequest(BaseModel):
     home_team: str
     away_team: str
@@ -72,56 +48,15 @@ class NeuralPredictionResponse(BaseModel):
     home_win_probability: float
 
 
-# Загрузка нейросети
 @app.on_event("startup")
 def load_artifacts():
-    global model, scaler, scaler_home, scaler_away, team_emas, teams_df
-    model_path = os.path.join(MODEL_DIR, "model.h5")
-    scaler_path = os.path.join(MODEL_DIR, "scaler.pkl")
-    scaler_home_path = os.path.join(MODEL_DIR, "scaler_home.pkl")
-    scaler_away_path = os.path.join(MODEL_DIR, "scaler_away.pkl")
-    emas_path = os.path.join(MODEL_DIR, "team_emas.pkl")
-    teams_path = os.path.join(MODEL_DIR, "teams.csv")
-
-    if not os.path.exists(model_path):
-        print("Neural network not found. Run train_model.py first.")
-        return
-    if load_model is None:
-        print("TensorFlow is not installed. Neural prediction artifacts were not loaded.")
-        return
-
-    try:
-        model = load_model(model_path, compile=False)
-
-        # Сначала используем пару scaler, созданную текущей версией обучения.
-        # Для старых артефактов используем резервный единый scaler.pkl.
-        if os.path.exists(scaler_home_path) and os.path.exists(scaler_away_path):
-            with open(scaler_home_path, "rb") as f:
-                scaler_home = pickle.load(f)
-            with open(scaler_away_path, "rb") as f:
-                scaler_away = pickle.load(f)
-            print("Loaded split scalers (scaler_home + scaler_away)")
-        elif os.path.exists(scaler_path):
-            with open(scaler_path, "rb") as f:
-                scaler = pickle.load(f)
-            print("Loaded legacy single scaler.pkl")
-        else:
-            print("WARNING: No scaler artifact found alongside model.h5")
-            return
-
-        with open(emas_path, "rb") as f:
-            team_emas = pickle.load(f)
-
-        if os.path.exists(teams_path):
-            teams_df = pd.read_csv(teams_path)
-
-        print("Neural network loaded successfully")
-    except Exception as e:
-        print(f"Error loading neural network: {e}")
+    get_model_artifacts()
 
 
 @app.on_event("startup")
 async def start_scheduler():
+    if not config.RUN_SCHEDULER:
+        return
     try:
         data_updater.start()
         print("Scheduler started")
@@ -131,6 +66,8 @@ async def start_scheduler():
 
 @app.on_event("shutdown")
 async def shutdown_scheduler():
+    if not data_updater.scheduler.running:
+        return
     try:
         data_updater.stop()
         print("Scheduler stopped")
@@ -143,6 +80,7 @@ async def shutdown_scheduler():
 @app.get("/api/neural/teams")
 @app.get("/neural/teams")
 def get_neural_teams():
+    teams_df = get_model_artifacts()["teams"]
     if teams_df is None:
         raise HTTPException(status_code=503, detail="Neural network not loaded")
     return teams_df[['team_abbrev', 'team_name']].drop_duplicates().to_dict(orient='records')
@@ -151,6 +89,10 @@ def get_neural_teams():
 @app.post("/api/neural/predict")
 @app.post("/neural/predict")
 def neural_predict(request: NeuralPredictionRequest):
+    artifacts = get_model_artifacts()
+    model, teams_df, team_emas = (artifacts[key] for key in ("model", "teams", "team_emas"))
+    scaler, scaler_home, scaler_away = (artifacts[key] for key in ("scaler", "scaler_home", "scaler_away"))
+    STATS = config.STATS
     if model is None or teams_df is None or (scaler is None and scaler_home is None):
         raise HTTPException(status_code=503, detail="Neural network not loaded")
 
@@ -364,10 +306,11 @@ async def root():
         "message": "HoopsAI API is running",
         "version": "1.0.0",
         "database": "PostgreSQL",
-        "neural_loaded": model is not None,
+        "neural_loaded": get_model_artifacts()["model"] is not None,
         "scheduler": {
-            "daily_update": "23:59",
-            "weekly_retrain": "Sunday 00:30"
+            "daily_update": DAILY_IMPORT_TIME_UTC,
+            "weekly_retrain": f"Sunday {WEEKLY_RETRAIN_TIME_UTC}",
+            "timezone": "UTC",
         },
         "endpoints": {
             "health": "/api/health or /health",

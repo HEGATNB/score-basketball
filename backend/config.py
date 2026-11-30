@@ -1,4 +1,5 @@
 import os
+import re
 from dotenv import load_dotenv
 from pathlib import Path
 from typing import List
@@ -11,6 +12,16 @@ if env_path.exists():
 else:
     print(f" env файл не найден: {env_path}")
     load_dotenv()
+
+
+def jwt_ttl_minutes(value: str) -> int:
+    match = re.fullmatch(r"([1-9][0-9]{0,3})(m|h|d)", value)
+    if not match:
+        raise ValueError("JWT_EXPIRES_IN must use minutes, hours, or days, up to 24h")
+    duration = int(match[1]) * {"m": 1, "h": 60, "d": 1440}[match[2]]
+    if duration > 1440:
+        raise ValueError("JWT_EXPIRES_IN cannot exceed 24h")
+    return duration
 
 
 class Config:
@@ -48,8 +59,10 @@ class Config:
         raise ValueError("JWT_SECRET must be set in the environment (see .env.example)!")
 
     JWT_EXPIRES_IN = os.getenv("JWT_EXPIRES_IN") or (
-        "1h" if os.getenv("ENVIRONMENT") == "production" else "7d"
+        "1h" if os.getenv("ENVIRONMENT") == "production" else "1d"
     )
+    JWT_TTL_MINUTES = jwt_ttl_minutes(JWT_EXPIRES_IN)
+    RUN_SCHEDULER = os.getenv("SCORE_RUN_SCHEDULER", "1") == "1"
 
     # Пути
     BASE_DIR = Path(__file__).resolve().parent

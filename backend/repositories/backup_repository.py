@@ -8,25 +8,6 @@ from datetime import datetime
 class BackupRepository(BaseRepository):
     # Репозиторий для работы с таблицей backups
 
-    def __init__(self, db: Session):
-        super().__init__(db)
-        self._create_table_if_not_exists()
-
-    def _create_table_if_not_exists(self):
-        # Создание таблицы backups если она не существует
-        query = """
-            CREATE TABLE IF NOT EXISTS backups (
-                id SERIAL PRIMARY KEY,
-                filename VARCHAR(255) NOT NULL,
-                size INTEGER,
-                type VARCHAR(50) DEFAULT 'manual',
-                status VARCHAR(50) DEFAULT 'completed',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """
-        self._execute(query)
-        self.db.commit()
-
     def create(self, filename: str, size: int, backup_type: str = "manual",
                status: str = "completed") -> int:
         # Создание записи о бэкапе

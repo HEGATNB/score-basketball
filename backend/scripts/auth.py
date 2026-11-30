@@ -8,7 +8,6 @@ import bcrypt
 from config import config
 
 JWT_SECRET = config.JWT_SECRET
-JWT_EXPIRES_IN = config.JWT_EXPIRES_IN
 
 def get_password_hash(password: str) -> str:
     salt = bcrypt.gensalt()
@@ -26,16 +25,6 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         return False
 
 # Парсинг данных из базы
-
-def parse_expires_in(expires_in: str) -> int:
-    if expires_in.endswith('d'):
-        return int(expires_in[:-1]) * 24 * 60
-    elif expires_in.endswith('h'):
-        return int(expires_in[:-1]) * 60
-    elif expires_in.endswith('m'):
-        return int(expires_in[:-1])
-    else:
-        return 7 * 24 * 60
 
 class TokenPayload:
     def __init__(self, user_id: int, email: str, role: str):
@@ -63,9 +52,8 @@ class TokenPayload:
 def generate_token(payload: TokenPayload) -> str:
 
     to_encode = payload.to_dict()
-    minutes = parse_expires_in(JWT_EXPIRES_IN)
     now = datetime.now(timezone.utc)
-    expire = now + timedelta(minutes=minutes)
+    expire = now + timedelta(minutes=config.JWT_TTL_MINUTES)
     # iat нужен для отзыва всех токенов пользователя (/logout-all);
     # jti — уникальный идентификатор токена для точечного отзыва.
     to_encode.update({
@@ -80,7 +68,11 @@ def generate_token(payload: TokenPayload) -> str:
 
 def verify_token(token: str) -> Optional[TokenPayload]:
     try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+        payload = jwt.decode(
+            token, JWT_SECRET, algorithms=["HS256"], options={"require": ["sub", "iat", "exp"]},
+        )
+        if not 0 < int(payload["exp"]) - int(payload["iat"]) <= 86400:
+            return None
         return TokenPayload.from_dict(payload)
-    except jwt.PyJWTError:
+    except (jwt.PyJWTError, TypeError, ValueError):
         return None

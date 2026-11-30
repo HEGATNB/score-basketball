@@ -8,32 +8,6 @@ from datetime import datetime
 class ModelMetricsRepository(BaseRepository):
     # Репозиторий для работы с таблицей model_metrics
 
-    def __init__(self, db: Session):
-        super().__init__(db)
-        self._create_table_if_not_exists()
-
-    # Создание таблицы model_metrics если она не существует
-    def _create_table_if_not_exists(self):
-        query = """
-            CREATE TABLE IF NOT EXISTS model_metrics (
-                id SERIAL PRIMARY KEY,
-                model_version VARCHAR(50) NOT NULL,
-                training_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                training_games_count INTEGER,
-                accuracy FLOAT,
-                loss FLOAT,
-                validation_accuracy FLOAT,
-                validation_loss FLOAT,
-                features_count INTEGER,
-                training_duration_seconds FLOAT,
-                status VARCHAR(20) DEFAULT 'completed',
-                error_message TEXT,
-                metadata JSONB
-            )
-        """
-        self._execute(query)
-        self.db.commit()
-
     # Создание записи с метриками модели
     def create(self, model_version: str, training_games_count: int = None,
                accuracy: float = None, loss: float = None,

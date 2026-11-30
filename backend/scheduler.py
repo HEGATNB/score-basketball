@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import contextmanager
 import json
 import logging
 from datetime import datetime, timezone
@@ -11,7 +12,9 @@ from pathlib import Path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from scripts.update_data import update_db_with_new_games
-from database import SessionLocal
+from config import config
+from database import SessionLocal, engine
+from sqlalchemy import text
 from services.audit_service import AuditService
 from services.import_alerts import send_import_alert
 from services.operations_report import build_report
@@ -27,6 +30,24 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
+DAILY_IMPORT_TIME_UTC = "10:00"
+WEEKLY_RETRAIN_TIME_UTC = "10:30"
+
+
+@contextmanager
+def job_lease(key):
+    with engine.begin() as conn:
+        yield conn.execute(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": key}).scalar()
+
+
+def daily_trigger():
+    hour, minute = map(int, DAILY_IMPORT_TIME_UTC.split(":"))
+    return CronTrigger(hour=hour, minute=minute, timezone="UTC")
+
+
+def retrain_trigger():
+    hour, minute = map(int, WEEKLY_RETRAIN_TIME_UTC.split(":"))
+    return CronTrigger(day_of_week="sun", hour=hour, minute=minute, timezone="UTC")
 
 # Обновление данных и переобучение модели
 
@@ -45,7 +66,10 @@ class DataUpdater:
         if self._import_lock.locked():
             return {"success": False, "status": "already_running"}
         async with self._import_lock:
-            return await self._update_data()
+            with job_lease(72619101) as acquired:
+                if not acquired:
+                    return {"success": False, "status": "already_running"}
+                return await self._update_data()
 
     async def _update_data(self):
         logger.info("=" * 60)
@@ -152,21 +176,27 @@ class DataUpdater:
         if self._retrain_lock.locked():
             return {"success": False, "status": "already_running"}
         async with self._retrain_lock:
-            try:
-                from scripts.train_model import train_model
-                from services.ai_service import reload_prediction_artifacts
+            with job_lease(72619102) as acquired:
+                if not acquired:
+                    return {"success": False, "status": "already_running"}
+                return await self._retrain_model()
 
-                model, _, _ = await asyncio.to_thread(train_model)
-                if model is None:
-                    raise RuntimeError("Training produced no model")
-                version = await asyncio.to_thread(reload_prediction_artifacts)
-                self.last_retrain_status = {
-                    "success": True, "timestamp": datetime.now(timezone.utc).isoformat(), "model_version": version,
-                }
-            except Exception:
-                logger.exception("Could not retrain the model")
-                self.last_retrain_status = {"success": False, "timestamp": datetime.now(timezone.utc).isoformat()}
-            return self.last_retrain_status
+    async def _retrain_model(self):
+        try:
+            from scripts.train_model import train_model
+            from services.ai_service import reload_prediction_artifacts
+
+            model, _, _ = await asyncio.to_thread(train_model)
+            if model is None:
+                raise RuntimeError("Training produced no model")
+            version = await asyncio.to_thread(reload_prediction_artifacts)
+            self.last_retrain_status = {
+                "success": True, "timestamp": datetime.now(timezone.utc).isoformat(), "model_version": version,
+            }
+        except Exception:
+            logger.exception("Could not retrain the model")
+            self.last_retrain_status = {"success": False, "timestamp": datetime.now(timezone.utc).isoformat()}
+        return self.last_retrain_status
 
     # Запуск планировщика
 
@@ -175,7 +205,7 @@ class DataUpdater:
         # поэтому импорт в 10:00 UTC уже содержит финальные счета.
         self.scheduler.add_job(
             self.update_data_daily,
-            trigger=CronTrigger(hour=10, minute=0, timezone="UTC"),
+            trigger=daily_trigger(),
             id="daily_data_update",
             name="Daily data update",
             replace_existing=True
@@ -193,7 +223,7 @@ class DataUpdater:
 
         self.scheduler.add_job(
             self.retrain_model_weekly,
-            trigger=CronTrigger(day_of_week='sun', hour=10, minute=30, timezone="UTC"),
+            trigger=retrain_trigger(),
             id="weekly_model_retrain",
             name="Weekly model retraining",
             replace_existing=True
@@ -218,12 +248,14 @@ class DataUpdater:
     def get_status(self):
         freshness = self._get_freshness()
         retrain = self.last_retrain_status
+        now = datetime.now(timezone.utc)
         return {
             "last_data_update": self.last_update_status,
             "last_model_retrain": {key: value for key, value in retrain.items() if key != "error"} if retrain else None,
-            "next_data_update": getattr(self.scheduler.get_job("daily_data_update"), "next_run_time", None),
-            "next_model_retrain": getattr(self.scheduler.get_job("weekly_model_retrain"), "next_run_time", None),
+            "next_data_update": daily_trigger().get_next_fire_time(None, now),
+            "next_model_retrain": retrain_trigger().get_next_fire_time(None, now),
             "is_running": self.scheduler.running,
+            "scheduler_mode": "embedded" if config.RUN_SCHEDULER else "external",
             **freshness,
         }
 
@@ -250,7 +282,7 @@ class DataUpdater:
         except Exception as e:
             logger.warning(f"Freshness query failed: {e}")
 
-        if self.last_successful_import is None:
+        if self.last_successful_import is None or not self.scheduler.running:
             self._load_import_status()
 
         import_state = "unknown"

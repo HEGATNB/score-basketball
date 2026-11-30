@@ -1,7 +1,8 @@
 import psycopg2
 from psycopg2.extras import RealDictCursor, execute_values
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import time
 import sys
 import os
@@ -17,6 +18,7 @@ DB_USER = config.DB_USER
 DB_PASSWORD = config.DB_PASSWORD
 DB_HOST = config.DB_HOST
 DB_PORT = config.DB_PORT
+NBA_TIMEZONE = ZoneInfo("America/New_York")
 
 # Расширенный маппинг названий команд из ESPN в аббревиатуры БД
 TEAM_NAME_MAP = {
@@ -172,7 +174,7 @@ def get_update_window_days(conn, minimum_days=2, max_days=120):
             return minimum_days
 
         if isinstance(raw_last_date, datetime):
-            last_date = raw_last_date.date()
+            last_date = raw_last_date.astimezone(NBA_TIMEZONE).date() if raw_last_date.tzinfo else raw_last_date.date()
         else:
             raw_text = str(raw_last_date).strip()
             try:
@@ -180,7 +182,7 @@ def get_update_window_days(conn, minimum_days=2, max_days=120):
             except ValueError:
                 last_date = datetime.strptime(raw_text[:19], "%Y-%m-%d %H:%M:%S").date()
 
-        gap_days = (datetime.now().date() - last_date).days + 1
+        gap_days = (datetime.now(NBA_TIMEZONE).date() - last_date).days + 1
         return max(minimum_days, min(gap_days, max_days))
     except Exception as e:
         print(f"Could not calculate update window, fallback to {minimum_days} days: {e}")
@@ -239,7 +241,9 @@ def parse_espn_game(event, team_id_map, boxscores):
     """Парсит данные с API и приводит их к структуре как в базе"""
     try:
         game_id = event['id']
-        game_date = datetime.strptime(event['date'], "%Y-%m-%dT%H:%MZ")
+        game_date = datetime.fromisoformat(event["date"].replace("Z", "+00:00"))
+        if game_date.tzinfo is None:
+            return None
 
         competitions = event.get('competitions', [{}])[0]
         competitors = competitions.get('competitors', [])
@@ -307,7 +311,7 @@ def parse_espn_game(event, team_id_map, boxscores):
 
         return {
             'game_id': f"ESPN_{game_id}",
-            'game_date': game_date.strftime("%Y-%m-%d %H:%M:%S"),
+            'game_date': game_date.astimezone(timezone.utc),
             'season_id': season_id,
             'season_type': 'Regular Season',
             'team_id_home': home_id,
@@ -408,13 +412,15 @@ def update_existing_games(conn, events_by_date, boxscores, updated_espn_ids):
     for date, events in events_by_date.items():
         print(f"\n Checking games for {date}")
 
+        day_start = datetime.combine(date, datetime.min.time(), tzinfo=NBA_TIMEZONE)
+        next_start = datetime.combine(date + timedelta(days=1), datetime.min.time(), tzinfo=NBA_TIMEZONE)
         cursor.execute("""
             SELECT game_id, team_id_home, team_id_away, team_abbreviation_home, team_abbreviation_away,
                    team_name_home, team_name_away, pts_home, pts_away, wl_home, wl_away
             FROM game
-            WHERE DATE(game_date) = %s
+            WHERE game_date >= %s AND game_date < %s
               AND (pts_home IS NULL OR pts_away IS NULL)
-        """, (date,))
+        """, (day_start, next_start))
 
         pending_games = cursor.fetchall()
 
@@ -583,7 +589,7 @@ def _import_games(conn, days_back):
     print(f"Connected to database")
 
     # Обе фазы получают один снимок ленты. Сбой источника отличается от дня без игр.
-    today = datetime.now().date()
+    today = datetime.now(NBA_TIMEZONE).date()
     events_by_date = {}
     for offset in range(days_back):
         date = today - timedelta(days=offset)

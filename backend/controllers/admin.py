@@ -239,29 +239,6 @@ async def create_backup(
     admin = await require_admin(request)
 
     try:
-        def check_table_exists(table_name: str) -> bool:
-            try:
-                result = db.execute(
-                    text("SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = :table_name)"),
-                    {"table_name": table_name}
-                ).scalar()
-                return result
-            except:
-                return False
-
-        if not check_table_exists("backups"):
-            db.execute(text("""
-                CREATE TABLE IF NOT EXISTS backups (
-                    id SERIAL PRIMARY KEY,
-                    filename VARCHAR(255) NOT NULL,
-                    size INTEGER,
-                    type VARCHAR(50) DEFAULT 'manual',
-                    status VARCHAR(50) DEFAULT 'completed',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """))
-            db.commit()
-
         teams = db.execute(text("SELECT * FROM team")).fetchall()
         matches = db.execute(text("SELECT * FROM game ORDER BY game_date DESC NULLS LAST, game_id LIMIT 1000")).fetchall()
 
