@@ -23,9 +23,8 @@ async def get_home_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
         player_service = PlayerService(db)
 
         # Выбираем ближайший предстоящий матч, а если его нет — последний завершённый
-        all_matches = match_service.get_all_matches(filters={}, skip=0, limit=20)
-        upcoming = [m for m in all_matches if m.get("status") != "finished"]
-        finished = [m for m in all_matches if m.get("status") == "finished"]
+        upcoming = match_service.get_all_matches(filters={"status": "scheduled"}, limit=6)
+        finished = match_service.get_all_matches(filters={"status": "finished"}, limit=6)
         featured_match = (upcoming[0] if upcoming else (finished[0] if finished else None))
 
         # Лучшие команды по числу побед
@@ -34,9 +33,10 @@ async def get_home_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
 
         # Лучшие игроки по набранным очкам
         try:
+            seasons = player_service.get_seasons()
             top_players = player_service.get_all_players(
                 team_abbrev=None,
-                season=None,
+                season=seasons[0] if seasons else None,
                 search=None,
                 min_games=15,
                 sort_by="pts",
@@ -56,7 +56,7 @@ async def get_home_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
             "topPlayers": top_players,
             "totals": {
                 "teams": len(all_teams),
-                "matches": len(all_matches),
+                "matches": len(upcoming) + len(finished),
                 "upcoming": len(upcoming),
                 "finished": len(finished),
             },

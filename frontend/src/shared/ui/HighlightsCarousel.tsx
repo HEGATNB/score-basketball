@@ -6,7 +6,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { AnimatePresence, motion } from 'framer-motion';
+import { motion } from 'framer-motion';
 import {
   ArrowRight,
   ChevronLeft,
@@ -110,7 +110,6 @@ export const HighlightsCarousel = () => {
   const [items, setItems] = useState<LiveHighlight[]>([]);
   const [loading, setLoading] = useState(true);
   const [active, setActive] = useState(0);
-  const [direction, setDirection] = useState<1 | -1>(1);
   const [paused, setPaused] = useState(false);
   const [hovering, setHovering] = useState(false);
   const [opened, setOpened] = useState<LiveHighlight | null>(null);
@@ -144,7 +143,6 @@ export const HighlightsCarousel = () => {
   const advance = useCallback(
     (delta: 1 | -1) => {
       if (total === 0) return;
-      setDirection(delta);
       setActive((a) => (a + delta + total) % total);
       startRef.current = Date.now();
       setProgress(0);
@@ -155,12 +153,11 @@ export const HighlightsCarousel = () => {
   const jumpTo = useCallback(
     (index: number) => {
       if (total === 0) return;
-      setDirection(index >= active ? 1 : -1);
       setActive(((index % total) + total) % total);
       startRef.current = Date.now();
       setProgress(0);
     },
-    [active, total],
+    [total],
   );
 
   // Auto-rotate with progress-bar animation. Pauses on hover, when user paused

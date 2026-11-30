@@ -4,6 +4,9 @@ import { ArrowLeft, Award, Cpu, Sparkles, Trophy, Zap } from 'lucide-react';
 import { apiRequest, type Prediction } from '@/shared/api/client';
 import { TeamMark } from '@/shared/ui/TeamMark';
 import { LoadingSpinner } from '@/shared/ui/LoadingSpinner';
+import { useT } from '@/shared/i18n';
+import { predictionMethod } from '@/shared/lib/predictionMethod';
+import { useModelBacktest } from '@/shared/hooks/useModelBacktest';
 
 function formatFactor(key: string) {
   return key
@@ -14,6 +17,8 @@ function formatFactor(key: string) {
 
 export const PredictionResultPage = () => {
   const { id } = useParams();
+  const t = useT();
+  const backtest = useModelBacktest();
   const [prediction, setPrediction] = useState<Prediction | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -57,10 +62,17 @@ export const PredictionResultPage = () => {
     );
   }
 
-  const aWins = prediction.probabilityTeam1 >= prediction.probabilityTeam2;
-  const winner = aWins ? prediction.team1 : prediction.team2;
   const pA = Number(prediction.probabilityTeam1);
   const pB = Number(prediction.probabilityTeam2);
+  const winner = pA === pB ? null : pA > pB ? prediction.team1 : prediction.team2;
+  const method = predictionMethod(prediction.modelVersion);
+  const backtestMethod = method === 'prediction.method.neural' ? 'neural' :
+    method === 'prediction.method.statistical' ? 'statistical' : null;
+  const probabilityBin = backtest?.status === 'available' && backtestMethod
+    ? backtest.methods[backtestMethod].reliability.find((bin) =>
+        pA / 100 >= bin.from && (pA / 100 < bin.to || bin.to === 1),
+      )
+    : undefined;
 
   return (
     <section className="section">
@@ -73,13 +85,12 @@ export const PredictionResultPage = () => {
         <div className="flex flex-wrap items-center gap-2">
           <span className="tag tag-hot">
             <Cpu className="h-3 w-3" />
-            AI РЕЗУЛЬТАТ
+            {t(method)}
           </span>
           <span className="tag tag-gold">
             <Sparkles className="h-3 w-3" />
-            {prediction.confidence}% уверенность
+            Оценка вероятностей
           </span>
-          {prediction.modelVersion && <span className="tag">v{prediction.modelVersion}</span>}
         </div>
 
         <h1
@@ -94,9 +105,14 @@ export const PredictionResultPage = () => {
         </h1>
 
         <p className="mt-6 max-w-2xl text-[15px] leading-relaxed text-[var(--text-2)]">
-          Модель склоняется к{' '}
-          <span className="font-semibold text-[var(--text)]">{winner?.name}</span> на основе формы,
-          EMA-сглаженных атаки и защиты и контекста матчапа.
+          {method === 'prediction.method.neural' && 'Вход модели — сглаженная статистика команд, включая очки, подборы и передачи. '}
+          {method === 'prediction.method.statistical' && 'Расчёт учитывает победы, последние матчи, личные встречи, домашнюю площадку и средние очки. '}
+          {probabilityBin ? (
+            <>Историческая частота побед первой команды для этого диапазона вероятностей
+              составила {Math.round(probabilityBin.observed * 100)}% по {probabilityBin.sampleSize} матчам.
+              95% интервал от {Math.round(probabilityBin.lower95 * 100)}% до {Math.round(probabilityBin.upper95 * 100)}%.
+              Интервал относится к результатам проверки метода на прошлых сезонах.</>
+          ) : 'Для этого диапазона пока нет опубликованной оценки по отложенным сезонам.'}
         </p>
 
         {/* MAIN RESULT */}
@@ -112,7 +128,7 @@ export const PredictionResultPage = () => {
               team={prediction.team1}
               probability={pA}
               expectedScore={prediction.expectedScoreTeam1}
-              isWinner={aWins}
+              isWinner={pA > pB}
             />
 
             <div className="flex flex-col items-center gap-2">
@@ -132,7 +148,7 @@ export const PredictionResultPage = () => {
               team={prediction.team2}
               probability={pB}
               expectedScore={prediction.expectedScoreTeam2}
-              isWinner={!aWins}
+              isWinner={pB > pA}
             />
           </div>
 
@@ -188,7 +204,7 @@ export const PredictionResultPage = () => {
                 Предполагаемый победитель
               </span>
             </div>
-            <p className="mt-5 font-display text-2xl uppercase">{winner?.name || '—'}</p>
+            <p className="mt-5 font-display text-2xl uppercase">{winner?.name || 'Равные шансы'}</p>
             <p className="mt-2 text-sm text-[var(--text-3)]">
               {Math.max(pA, pB).toFixed(0)}% вероятность
             </p>
@@ -206,13 +222,13 @@ export const PredictionResultPage = () => {
                 className="font-mono text-[10px] uppercase text-[var(--text-3)]"
                 style={{ letterSpacing: '0.22em' }}
               >
-                Ожидаемый счёт
+                Условная оценка счёта
               </span>
             </div>
             <p className="mt-5 font-mono text-4xl tab-num">
               {prediction.expectedScoreTeam1} – {prediction.expectedScoreTeam2}
             </p>
-            <p className="mt-2 text-sm text-[var(--text-3)]">Среднее по сэмплам модели</p>
+            <p className="mt-2 text-sm text-[var(--text-3)]">Расчёт по вероятностям победы и среднему числу очков</p>
           </div>
 
           <div className="card p-8">
@@ -227,10 +243,12 @@ export const PredictionResultPage = () => {
                 className="font-mono text-[10px] uppercase text-[var(--text-3)]"
                 style={{ letterSpacing: '0.22em' }}
               >
-                Модель
+                Версия метода
               </span>
             </div>
-            <p className="mt-5 font-display text-2xl uppercase">{prediction.modelVersion || 'v1.0'}</p>
+            <p className="mt-5 font-display text-2xl uppercase">
+              {prediction.modelVersion && prediction.modelVersion !== 'unknown' ? prediction.modelVersion : '—'}
+            </p>
             <p className="mt-2 text-sm text-[var(--text-3)]">
               {prediction.trainingDataPoints
                 ? `${prediction.trainingDataPoints.toLocaleString('ru')} обучающих игр`
@@ -333,7 +351,7 @@ function TeamProb({ team, probability, expectedScore, isWinner }: TeamProbProps)
           className="font-mono text-[10px] uppercase text-[var(--text-3)]"
           style={{ letterSpacing: '0.22em' }}
         >
-          Ожидаемо
+          Условный счёт
         </p>
         <p className="font-mono text-2xl tab-num">{expectedScore}</p>
       </div>

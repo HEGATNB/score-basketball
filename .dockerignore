@@ -1,0 +1,10 @@
+**/node_modules
+**/dist
+**/__pycache__
+**/.venv
+**/.env
+**/.env.*
+backend/env
+backend/backups
+.git
+.score-*

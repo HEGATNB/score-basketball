@@ -15,8 +15,11 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from repositories.prediction_repository import PredictionRepository
 from repositories.game_repository import GameRepository
 from repositories.team_repository import TeamRepository
+from config import config
+from services.model_artifacts import model_version
+from services.statistical_prediction import statistical_probability
 
-MODEL_DIR = "./models"
+MODEL_DIR = config.MODEL_DIR
 
 # Артефакты нейросети загружаются один раз на процесс и разделяются между всеми
 # экземплярами AIService. Раньше model.h5 считывался с диска на каждый запрос
@@ -25,6 +28,7 @@ MODEL_DIR = "./models"
 _ARTIFACTS = {
     "loaded": False,
     "model": None,
+    "version": None,
     "scaler": None,       # устаревший единый scaler.pkl (fallback)
     "scaler_home": None,  # текущий формат обучения: раздельные scaler
     "scaler_away": None,
@@ -35,10 +39,11 @@ _ARTIFACTS = {
 _PREDICTIONS_TABLE_CREATED = False
 
 
-def _load_artifacts_once():
-    if _ARTIFACTS["loaded"]:
+def _load_artifacts_once(force=False):
+    global _ARTIFACTS
+    if _ARTIFACTS["loaded"] and not force:
         return
-    _ARTIFACTS["loaded"] = True
+    artifacts = {"loaded": True, "model": None, "version": None, "scaler": None, "scaler_home": None, "scaler_away": None, "team_emas": {}}
 
     model_path = os.path.join(MODEL_DIR, "model.h5")
     scaler_path = os.path.join(MODEL_DIR, "scaler.pkl")
@@ -47,31 +52,42 @@ def _load_artifacts_once():
     emas_path = os.path.join(MODEL_DIR, "team_emas.pkl")
 
     if not os.path.exists(model_path):
+        if not _ARTIFACTS["loaded"]:
+            _ARTIFACTS = artifacts
         return
     try:
         from tensorflow.keras.models import load_model
-        _ARTIFACTS["model"] = load_model(model_path)
+        artifacts["model"] = load_model(model_path, compile=False)
 
         # Сначала используем пару scaler, созданную текущей версией обучения.
         # Для старых артефактов — резервный единый scaler.pkl.
         if os.path.exists(scaler_home_path) and os.path.exists(scaler_away_path):
             with open(scaler_home_path, "rb") as f:
-                _ARTIFACTS["scaler_home"] = pickle.load(f)
+                artifacts["scaler_home"] = pickle.load(f)
             with open(scaler_away_path, "rb") as f:
-                _ARTIFACTS["scaler_away"] = pickle.load(f)
+                artifacts["scaler_away"] = pickle.load(f)
             print("AI Service: загружены раздельные scaler (scaler_home + scaler_away)")
         elif os.path.exists(scaler_path):
             with open(scaler_path, "rb") as f:
-                _ARTIFACTS["scaler"] = pickle.load(f)
+                artifacts["scaler"] = pickle.load(f)
             print("AI Service: загружен устаревший единый scaler.pkl")
+        else:
+            raise ValueError("Model scaler is missing")
 
         with open(emas_path, "rb") as f:
-            _ARTIFACTS["team_emas"] = pickle.load(f)
+            artifacts["team_emas"] = pickle.load(f)
 
+        artifacts["version"] = model_version(model_path)
+        _ARTIFACTS = artifacts
         print("AI Service: модель загружена")
     except Exception as e:
+        if not _ARTIFACTS["loaded"]:
+            _ARTIFACTS["loaded"] = True
         print(f"AI Service: ошибка загрузки модели: {e}")
 
+def reload_prediction_artifacts():
+    _load_artifacts_once(force=True)
+    return _ARTIFACTS["version"]
 
 class AIService:
     def __init__(self, db: Session):
@@ -93,6 +109,7 @@ class AIService:
         # Модель и scaler разделяются между запросами; DDL выполняется один раз.
         _load_artifacts_once()
         self.model = _ARTIFACTS["model"]
+        self.model_version = _ARTIFACTS["version"]
         self.scaler = _ARTIFACTS["scaler"]
         self.scaler_home = _ARTIFACTS["scaler_home"]
         self.scaler_away = _ARTIFACTS["scaler_away"]
@@ -118,6 +135,7 @@ class AIService:
                     confidence FLOAT,
                     model_version VARCHAR(50),
                     features JSONB,
+                    game_id TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """))
@@ -168,44 +186,21 @@ class AIService:
                         "probabilityTeam1": round(prob1, 1),
                         "probabilityTeam2": round(100 - prob1, 1),
                         "confidence": round(min(95, 70 + abs(prob1 - 50)), 1),
-                        "modelVersion": "model-v1",
+                        "modelVersion": self.model_version,
                     }
             except Exception as e:
                 print(f"preview neural failed, falling back to statistical: {e}")
 
         # Резервный статистический расчёт с теми же коэффициентами, что и _predict_statistical
         try:
-            t1_stats = self.get_team_stats_by_season(team1_id)
-            t2_stats = self.get_team_stats_by_season(team2_id)
-            t1_hist = self._get_team_history(team1_id, 20)
-            t2_hist = self._get_team_history(team2_id, 20)
-            h2h = self._get_head_to_head(team1_id, team2_id, 10)
-            t1_wr = self._calculate_win_rate(team1_id, t1_hist)
-            t2_wr = self._calculate_win_rate(team2_id, t2_hist)
-            h2h_factor = self._calculate_head_to_head_factor(h2h, team1_id) if h2h else 0.5
-            t1_form = self._calculate_recent_form(team1_id, t1_hist[:5])
-            t2_form = self._calculate_recent_form(team2_id, t2_hist[:5])
-            form_factor = t1_form / (t1_form + t2_form) if (t1_form + t2_form) > 0 else 0.5
-
-            if t1_stats and t2_stats:
-                off_f = t1_stats.get('pts_pg', 110) / (
-                    t1_stats.get('pts_pg', 110) + t2_stats.get('opp_pts_pg', 110))
-                def_f = t2_stats.get('opp_pts_pg', 110) / (
-                    t1_stats.get('opp_pts_pg', 110) + t2_stats.get('opp_pts_pg', 110))
-                strength = (off_f + def_f) / 2
-            else:
-                strength = 0.5
-
-            prob1 = (t1_wr * 0.3 + 0.55 * 0.2 + h2h_factor * 0.15 +
-                     form_factor * 0.2 + strength * 0.15) * 100
-            prob1 = max(0, min(100, prob1))
+            prob1 = self._statistical_probability(team1_id, team2_id) * 100
             return {
                 "team1Id": team1_id,
                 "team2Id": team2_id,
                 "probabilityTeam1": round(prob1, 1),
                 "probabilityTeam2": round(100 - prob1, 1),
                 "confidence": round(70 + min(20, abs(prob1 - 50) / 2), 1),
-                "modelVersion": "statistical-v1",
+                "modelVersion": "statistical-v2",
             }
         except Exception as e:
             print(f"preview statistical failed: {e}")
@@ -226,7 +221,7 @@ class AIService:
                 "modelVersion": "records-only",
             }
 
-    async def predict_match(self, team1_id: int, team2_id: int, user_id: int) -> Dict[str, Any]:
+    async def predict_match(self, team1_id: int, team2_id: int, user_id: int, game_id: str | None = None) -> Dict[str, Any]:
         print(f"AI предсказание: Команда {team1_id} vs Команда {team2_id}")
 
         # Получаем данные о командах
@@ -240,21 +235,22 @@ class AIService:
         if self.model is not None and self.team_emas and (
                 self.scaler is not None or (self.scaler_home is not None and self.scaler_away is not None)):
             try:
-                return await self._predict_with_model(team1_id, team2_id, user_id, team1, team2)
+                return await self._predict_with_model(team1_id, team2_id, user_id, team1, team2, game_id)
             except Exception as e:
                 print(f"Ошибка при использовании модели: {e}")
 
         # Иначе используем статистический метод
-        return await self._predict_statistical(team1_id, team2_id, user_id, team1, team2)
+        return await self._predict_statistical(team1_id, team2_id, user_id, team1, team2, game_id)
 
-    async def _predict_with_model(self, team1_id: int, team2_id: int, user_id: int, team1: Dict, team2: Dict) -> Dict[
-        str, Any]:
+    async def _predict_with_model(
+        self, team1_id: int, team2_id: int, user_id: int, team1: Dict, team2: Dict, game_id: str | None,
+    ) -> Dict[str, Any]:
         # Предсказание с использованием обученной модели
         home_id = str(team1_id)
         away_id = str(team2_id)
 
         if home_id not in self.team_emas or away_id not in self.team_emas:
-            return await self._predict_statistical(team1_id, team2_id, user_id, team1, team2)
+            return await self._predict_statistical(team1_id, team2_id, user_id, team1, team2, game_id)
 
         home_ema = self.team_emas[home_id]
         away_ema = self.team_emas[away_id]
@@ -300,8 +296,9 @@ class AIService:
             score1=score1,
             score2=score2,
             confidence=confidence,
-            model_version="model-v1",
-            features=features_dict
+            model_version=self.model_version,
+            features=features_dict,
+            game_id=game_id,
         )
 
         return {
@@ -316,56 +313,19 @@ class AIService:
             "team1": team1,
             "team2": team2,
             "createdAt": datetime.now().isoformat(),
-            "modelVersion": "model-v1"
+            "modelVersion": self.model_version
         }
 
-    async def _predict_statistical(self, team1_id: str, team2_id: str, user_id: int, team1: Dict, team2: Dict) -> Dict[
-        str, Any]:
+    async def _predict_statistical(
+        self, team1_id: int, team2_id: int, user_id: int, team1: Dict, team2: Dict, game_id: str | None,
+    ) -> Dict[str, Any]:
         #Статистический метод предсказания
         try:
             # Получаем статистику команд
             team1_stats = self.get_team_stats_by_season(team1_id)
             team2_stats = self.get_team_stats_by_season(team2_id)
 
-            # Получаем историю матчей
-            team1_history = self._get_team_history(team1_id, 20)
-            team2_history = self._get_team_history(team2_id, 20)
-            head_to_head = self._get_head_to_head(team1_id, team2_id, 10)
-
-            # Рассчитываем факторы
-            team1_win_rate = self._calculate_win_rate(team1_id, team1_history)
-            team2_win_rate = self._calculate_win_rate(team2_id, team2_history)
-
-            # Фактор преимущества дома
-            home_advantage = 0.55
-
-            # Фактор личных встреч
-            head_to_head_factor = self._calculate_head_to_head_factor(head_to_head, team1_id) if head_to_head else 0.5
-
-            # Фактор формы
-            team1_form = self._calculate_recent_form(team1_id, team1_history[:5])
-            team2_form = self._calculate_recent_form(team2_id, team2_history[:5])
-            form_factor = team1_form / (team1_form + team2_form) if (team1_form + team2_form) > 0 else 0.5
-
-            # Фактор силы
-            if team1_stats and team2_stats:
-                offensive_factor = team1_stats.get('pts_pg', 110) / (
-                        team1_stats.get('pts_pg', 110) + team2_stats.get('opp_pts_pg', 110))
-                defensive_factor = team2_stats.get('opp_pts_pg', 110) / (
-                        team1_stats.get('opp_pts_pg', 110) + team2_stats.get('opp_pts_pg', 110))
-                strength_factor = (offensive_factor + defensive_factor) / 2
-            else:
-                strength_factor = 0.5
-
-            # Общая вероятность
-            prob1 = (
-                            team1_win_rate * 0.3 +
-                            home_advantage * 0.2 +
-                            head_to_head_factor * 0.15 +
-                            form_factor * 0.2 +
-                            strength_factor * 0.15
-                    ) * 100
-
+            prob1 = self._statistical_probability(team1_id, team2_id) * 100
             prob2 = 100 - prob1
             confidence = 70 + min(20, abs(prob1 - 50) / 2)
 
@@ -387,8 +347,8 @@ class AIService:
                 score1=score1,
                 score2=score2,
                 confidence=confidence,
-                model_version="statistical-v1",
-                features=None
+                model_version="statistical-v2",
+                game_id=game_id,
             )
 
             return {
@@ -403,7 +363,7 @@ class AIService:
                 "team1": team1,
                 "team2": team2,
                 "createdAt": datetime.now().isoformat(),
-                "modelVersion": "statistical-v1"
+                "modelVersion": "statistical-v2"
             }
 
         except Exception as e:
@@ -421,55 +381,13 @@ class AIService:
     def _get_head_to_head(self, team1_id: str, team2_id: str, limit: int = 20):
         return self.game_repo.get_head_to_head(team1_id, team2_id, limit=limit)
 
-    def _calculate_win_rate(self, team_id: int, history: List[Dict]) -> float:
-        team_id = str(team_id)
-        if not history:
-            return 0.5
-
-        wins = 0
-        for match in history:
-            if str(match["team_id_home"]) == team_id:
-                if match.get("wl_home") == "W":
-                    wins += 1
-            elif str(match["team_id_away"]) == team_id:
-                if match.get("wl_away") == "W":
-                    wins += 1
-
-        return wins / len(history)
-
-    def _calculate_recent_form(self, team_id: str, recent_matches: List[Dict]) -> float:
-        team_id = str(team_id)
-        if not recent_matches:
-            return 0.5
-
-        total_score = 0
-        for i, match in enumerate(recent_matches):
-            weight = 1.0 - (i * 0.1)
-            if str(match.get("team_id_home")) == team_id:
-                if match.get("wl_home") == "W":
-                    total_score += 1.0 * weight
-            elif str(match.get("team_id_away")) == team_id:
-                if match.get("wl_away") == "W":
-                    total_score += 1.0 * weight
-
-        max_possible = sum([1.0 - (i * 0.1) for i in range(len(recent_matches))])
-        return total_score / max_possible if max_possible > 0 else 0.5
-
-    def _calculate_head_to_head_factor(self, head_to_head: List[Dict], team1_id: str) -> float:
-        team1_id = str(team1_id)
-        if not head_to_head:
-            return 0.5
-
-        team1_wins = 0
-        for match in head_to_head:
-            if str(match.get("team_id_home")) == team1_id:
-                if match.get("wl_home") == "W":
-                    team1_wins += 1
-            elif str(match.get("team_id_away")) == team1_id:
-                if match.get("wl_away") == "W":
-                    team1_wins += 1
-
-        return team1_wins / len(head_to_head)
+    def _statistical_probability(self, team1_id, team2_id):
+        return statistical_probability(
+            team1_id, team2_id,
+            self._get_team_history(team1_id, 30),
+            self._get_team_history(team2_id, 30),
+            self._get_head_to_head(team1_id, team2_id, 10),
+        )
 
     async def _save_prediction(self, user_id: int, team1_id: int, team2_id: int,
                                prob1: float, prob2: float, score1: int, score2: int,
@@ -526,7 +444,7 @@ class AIService:
 
         predictions = []
         for pred in predictions_data:
-            model_version = pred.get("model_version") or "statistical-v1"
+            model_version = pred.get("model_version") or "unknown"
 
             predictions.append({
                 "id": str(pred["id"]),
@@ -570,7 +488,7 @@ class AIService:
             prob2 = float(pred.get("probability_team2", 0))
             confidence = float(pred.get("confidence", 0))
 
-            model_version = pred.get("model_version") or "statistical-v1"
+            model_version = pred.get("model_version") or "unknown"
 
             response = {
                 "id": str(pred["id"]),
@@ -639,28 +557,33 @@ class AIService:
             total_pred = stats.get("total_predictions", 0)
             total_users = stats.get("total_users", 0)
 
-            # Используем count() для общего количества матчей
-            total_games = self.game_repo.count()
+            metrics = None
+            if self.model_version and self.db.execute(text("SELECT to_regclass('model_metrics')")).scalar():
+                metrics = self.db.execute(text("""
+                    SELECT training_games_count, training_date
+                    FROM model_metrics WHERE model_version = :version AND status = 'completed'
+                    ORDER BY training_date DESC LIMIT 1
+                """), {"version": self.model_version}).mappings().first()
 
             accuracy = await self.evaluate_model()
 
             return {
                 "totalPredictions": total_pred,
                 "totalUsers": total_users,
-                "totalTrainingGames": total_games,
-                "accuracy": round(accuracy * 100, 1) if accuracy else None,
-                "modelVersion": "v1.0",
-                "lastUpdated": datetime.now().isoformat()
+                "totalTrainingGames": metrics["training_games_count"] if metrics else None,
+                "accuracy": round(accuracy * 100, 1) if accuracy is not None else None,
+                "modelVersion": self.model_version or "statistical-v2",
+                "lastUpdated": metrics["training_date"].isoformat() if metrics else None,
             }
         except Exception as e:
             print(f"Ошибка получения статистики модели: {e}")
             return {
                 "totalPredictions": 0,
                 "totalUsers": 0,
-                "totalTrainingGames": 0,
+                "totalTrainingGames": None,
                 "accuracy": None,
-                "modelVersion": "v1.0",
-                "lastUpdated": datetime.now().isoformat()
+                "modelVersion": None,
+                "lastUpdated": None,
             }
 
     async def train_on_actual_result(self, match):

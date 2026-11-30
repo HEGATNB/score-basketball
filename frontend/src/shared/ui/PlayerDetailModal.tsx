@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { X, Ruler, Weight, Calendar, GraduationCap, MapPin, Trophy } from 'lucide-react';
 import type { Player } from '@/shared/api/client';
 import { apiRequest } from '@/shared/api/client';
 import { PlayerAvatar } from './PlayerAvatar';
 import { TeamLogo } from './TeamLogo';
 import { getTeamBrand } from '@/shared/lib/teamBrand';
+import { FormComparison } from './FormComparison';
 
 interface SeasonRow {
   season: string;
@@ -49,6 +50,8 @@ function asText(v: unknown, fallback = '—'): string {
 }
 
 export const PlayerDetailModal = ({ player, onClose }: Props) => {
+  const dialogRef = useRef<HTMLElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   const [data, setData] = useState<PlayerBreakdown | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -83,8 +86,23 @@ export const PlayerDetailModal = ({ player, onClose }: Props) => {
   // Escape + body scroll lock
   useEffect(() => {
     if (!player) return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
+      if (e.key !== 'Tab') return;
+      const controls = [...(dialogRef.current?.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), [tabindex="0"]',
+      ) ?? [])].filter((element) => element.getClientRects().length > 0);
+      const first = controls[0];
+      const last = controls.at(-1);
+      if (e.shiftKey && document.activeElement === first && last) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last && first) {
+        e.preventDefault();
+        first.focus();
+      }
     };
     window.addEventListener('keydown', onKey);
     const prev = document.body.style.overflow;
@@ -92,6 +110,7 @@ export const PlayerDetailModal = ({ player, onClose }: Props) => {
     return () => {
       window.removeEventListener('keydown', onKey);
       document.body.style.overflow = prev;
+      if (previousFocus?.isConnected) previousFocus.focus();
     };
   }, [player, onClose]);
 
@@ -125,7 +144,8 @@ export const PlayerDetailModal = ({ player, onClose }: Props) => {
       style={{ background: 'rgba(6,7,10,0.82)', backdropFilter: 'blur(10px)' }}
       onClick={onClose}
     >
-      <article className="player-modal" onClick={(e) => e.stopPropagation()}>
+      <article ref={dialogRef} className="player-modal" role="dialog" aria-modal="true" aria-labelledby="player-modal-name"
+        onClick={(e) => e.stopPropagation()}>
         {/* Hero — dark backdrop with team-color glow + photo on right */}
         <div
           className="player-modal-hero"
@@ -139,6 +159,7 @@ export const PlayerDetailModal = ({ player, onClose }: Props) => {
           <div className="player-modal-hero-noise" aria-hidden />
           <div className="player-modal-hero-glow" aria-hidden />
           <button
+            ref={closeRef}
             onClick={onClose}
             aria-label="Закрыть"
             className="player-modal-close"
@@ -161,7 +182,7 @@ export const PlayerDetailModal = ({ player, onClose }: Props) => {
                 {asText(player.team_abbrev || player.team?.abbrev, 'NBA')}
                 {player.number ? ` · #${asText(player.number)}` : ''}
               </div>
-              <h2 className="player-modal-name">{fullName}</h2>
+              <h2 className="player-modal-name" id="player-modal-name">{fullName}</h2>
               {player.team && (
                 <div className="player-modal-team">
                   <TeamLogo team={player.team} size={28} />
@@ -276,6 +297,8 @@ export const PlayerDetailModal = ({ player, onClose }: Props) => {
         </div>
 
         {/* Career summary card */}
+        <div className="px-4 pb-4 sm:px-6"><FormComparison endpoint={`/players/${player.id}/form`} /></div>
+
         {data?.career && (
           <div className="player-modal-career">
             <div className="career-row">

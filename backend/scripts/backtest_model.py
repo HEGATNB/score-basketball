@@ -1,144 +1,121 @@
-import json
-import sys
+"""Сравнивает текущую архитектуру DNN и резервный метод на последующих сезонах."""
+
+import argparse
+from collections import defaultdict, deque
 from datetime import datetime, timezone
+import json
+from math import sqrt
 from pathlib import Path
-from typing import Any, Dict, List
 
 import numpy as np
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, brier_score_loss, log_loss, roc_auc_score
-from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score, brier_score_loss, log_loss
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-MODEL_DIR = Path(__file__).resolve().parent.parent / "models"
-BACKTEST_PATH = MODEL_DIR / "backtest_metrics.json"
-
-sys.path.append(str(BASE_DIR))
-
-from scripts.train_model import build_dataset, load_environment, load_finished_games  # noqa: E402
+from config import config
+from scripts.train_model import build_model, load_games, normalize_features_separate, preprocess_and_build_dataset
+from services.statistical_prediction import statistical_probability
 
 
-def _safe_roc_auc(y_true: np.ndarray, y_prob: np.ndarray):
-    if len(np.unique(y_true)) < 2:
-        return None
-    return float(roc_auc_score(y_true, y_prob))
+def _fallback_predictions(games):
+    teams = defaultdict(lambda: deque(maxlen=30))
+    pairs = defaultdict(lambda: deque(maxlen=10))
+    forecasts = []
+    for game in games:
+        home, away = str(game["team_id_home"]), str(game["team_id_away"])
+        pair = tuple(sorted((home, away)))
+        forecasts.append(statistical_probability(home, away, list(teams[home]), list(teams[away]), list(pairs[pair])))
+        teams[home].appendleft(game)
+        teams[away].appendleft(game)
+        pairs[pair].appendleft(game)
+    return np.array(forecasts)
 
 
-def _fold_metrics(y_true: np.ndarray, y_prob: np.ndarray) -> Dict[str, float]:
-    y_prob = np.clip(y_prob, 1e-6, 1 - 1e-6)
-    y_pred = (y_prob >= 0.5).astype(int)
-
+def _scores(outcomes, probabilities):
     return {
-        "accuracy": float(accuracy_score(y_true, y_pred)),
-        "logLoss": float(log_loss(y_true, y_prob)),
-        "brierScore": float(brier_score_loss(y_true, y_prob)),
-        "rocAuc": _safe_roc_auc(y_true, y_prob),
+        "sampleSize": len(outcomes),
+        "accuracy": float(accuracy_score(outcomes, probabilities >= 0.5)),
+        "brierScore": float(brier_score_loss(outcomes, probabilities)),
+        "logLoss": float(log_loss(outcomes, np.clip(probabilities, 1e-6, 1 - 1e-6), labels=[0, 1])),
     }
 
 
-def run_walk_forward_backtest(n_folds: int = 5) -> Dict[str, Any]:
-    load_environment()
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-
-    games_df = load_finished_games()
-    if games_df.empty:
-        raise RuntimeError("No finished games found for backtesting.")
-
-    X, y, _, dates, _ = build_dataset(games_df)
-    total_rows = len(X)
-
-    warmup = max(250, int(total_rows * 0.4))
-    remaining = total_rows - warmup
-    if remaining < n_folds * 20:
-        raise RuntimeError("Not enough games for walk-forward folds after warmup window.")
-
-    fold_size = remaining // n_folds
-    folds: List[Dict[str, Any]] = []
-    fold_metrics: List[Dict[str, float]] = []
-
-    for fold_index in range(n_folds):
-        train_end = warmup + fold_index * fold_size
-        test_start = train_end
-        test_end = warmup + (fold_index + 1) * fold_size if fold_index < n_folds - 1 else total_rows
-
-        X_train = X[:train_end]
-        y_train = y[:train_end]
-        X_test = X[test_start:test_end]
-        y_test = y[test_start:test_end]
-        if len(X_test) == 0:
+def _reliability(outcomes, probabilities):
+    bins = []
+    for index in range(10):
+        lower, upper = index / 10, (index + 1) / 10
+        mask = (probabilities >= lower) & ((probabilities < upper) if index < 9 else (probabilities <= upper))
+        n = int(mask.sum())
+        if n < 30:
             continue
+        rate = float(outcomes[mask].mean())
+        z = 1.96
+        scale = 1 + z ** 2 / n
+        center = (rate + z ** 2 / (2 * n)) / scale
+        margin = z * sqrt(rate * (1 - rate) / n + z ** 2 / (4 * n ** 2)) / scale
+        bins.append({
+            "from": lower, "to": upper, "sampleSize": n, "observed": rate,
+            "lower95": max(0.0, center - margin), "upper95": min(1.0, center + margin),
+        })
+    return bins
 
-        scaler = StandardScaler()
-        X_train_scaled = scaler.fit_transform(X_train)
-        X_test_scaled = scaler.transform(X_test)
 
-        model = LogisticRegression(max_iter=2000, class_weight="balanced")
-        model.fit(X_train_scaled, y_train)
-        y_prob = model.predict_proba(X_test_scaled)[:, 1]
-
-        metrics = _fold_metrics(y_test, y_prob)
-        fold_metrics.append(metrics)
-
-        folds.append(
-            {
-                "fold": fold_index + 1,
-                "trainRows": int(len(X_train)),
-                "testRows": int(len(X_test)),
-                "trainStart": str(dates[0].date()) if dates else None,
-                "trainEnd": str(dates[train_end - 1].date()) if dates and train_end > 0 else None,
-                "testStart": str(dates[test_start].date()) if dates and test_start < len(dates) else None,
-                "testEnd": str(dates[test_end - 1].date()) if dates and test_end > 0 else None,
-                **metrics,
-            }
-        )
-
+def evaluate_games(games, epochs=15, min_train=250, min_test=40):
+    games = games.sort_values(["game_date", "game_id"]).reset_index(drop=True)
+    X, y, weights, _, dates = preprocess_and_build_dataset(games.copy())
+    fallback = _fallback_predictions(games.to_dict("records"))
+    # Год начала сезона. Переход в октябре соответствует архивному каталогу SCORE.
+    seasons = np.array([day.year if day.month >= 10 else day.year - 1 for day in dates])
+    folds = []
+    totals = {"outcomes": [], "neural": [], "statistical": []}
+    for season in sorted(set(seasons)):
+        train, test = seasons < season, seasons == season
+        if train.sum() < min_train or test.sum() < min_test or len(set(y[train])) < 2:
+            continue
+        X_train, X_test, _, _ = normalize_features_separate(X[train], X[test])
+        model = build_model(X_train.shape[1])
+        model.fit(X_train, y[train], sample_weight=weights[train], epochs=epochs, batch_size=64, verbose=0)
+        neural = model.predict(X_test, verbose=0).ravel()
+        outcomes = y[test]
+        totals["outcomes"].extend(outcomes)
+        totals["neural"].extend(neural)
+        totals["statistical"].extend(fallback[test])
+        folds.append({
+            "season": int(season), "trainingGames": int(train.sum()),
+            "neural": _scores(outcomes, neural), "statistical": _scores(outcomes, fallback[test]),
+        })
     if not folds:
-        raise RuntimeError("Walk-forward failed: no folds were produced.")
-
-    mean_accuracy = float(np.mean([fold["accuracy"] for fold in folds]))
-    mean_logloss = float(np.mean([fold["logLoss"] for fold in folds]))
-    mean_brier = float(np.mean([fold["brierScore"] for fold in folds]))
-    roc_values = [fold["rocAuc"] for fold in folds if fold["rocAuc"] is not None]
-    mean_roc = float(np.mean(roc_values)) if roc_values else None
-
-    summary = {
-        "generatedAt": datetime.now(timezone.utc).isoformat(),
-        "folds": folds,
-        "summary": {
-            "foldCount": len(folds),
-            "meanAccuracy": mean_accuracy,
-            "meanLogLoss": mean_logloss,
-            "meanBrierScore": mean_brier,
-            "meanRocAuc": mean_roc,
-            "rows": int(total_rows),
-        },
+        raise ValueError("Need at least two seasons with sufficient completed games")
+    outcomes = np.array(totals["outcomes"])
+    methods = {}
+    for method in ("neural", "statistical"):
+        probabilities = np.array(totals[method])
+        methods[method] = {**_scores(outcomes, probabilities), "reliability": _reliability(outcomes, probabilities)}
+    return {
+        "status": "available", "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "methodology": "expanding past seasons, one subsequent season per test fold",
+        "folds": folds, "methods": methods,
     }
 
-    BACKTEST_PATH.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    return summary
 
-
-def save_summary_to_db(summary: Dict[str, Any]) -> None:
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--epochs", type=int, default=15)
+    args = parser.parse_args()
+    if args.epochs < 1:
+        parser.error("--epochs must be positive")
+    games = load_games()
+    if games.empty:
+        parser.exit(1, "No finished games in the database.\n")
     try:
-        from database import SessionLocal
-        from services.model_metrics_service import ModelMetricsService
-
-        db = SessionLocal()
-        try:
-            svc = ModelMetricsService(db)
-            svc.save_backtest_summary(summary)
-        finally:
-            db.close()
-    except Exception as exc:
-        print(f"Warning: could not persist backtest summary to DB: {exc}")
+        report = evaluate_games(games, epochs=args.epochs)
+    except ValueError as exc:
+        parser.exit(1, f"{exc}\n")
+    output = Path(config.MODEL_DIR) / "backtest_metrics.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output.with_suffix(".tmp")
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(output)
+    print(f"Retrospective comparison saved to {output}")
 
 
 if __name__ == "__main__":
-    output = run_walk_forward_backtest()
-    save_summary_to_db(output)
-    print(
-        "Backtest complete. "
-        f"meanAccuracy={output['summary']['meanAccuracy']:.4f}, "
-        f"meanLogLoss={output['summary']['meanLogLoss']:.4f}, "
-        f"meanBrier={output['summary']['meanBrierScore']:.4f}"
-    )
+    main()

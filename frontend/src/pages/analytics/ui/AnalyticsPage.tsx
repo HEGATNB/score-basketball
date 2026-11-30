@@ -12,12 +12,11 @@ import {
   Calendar,
 } from 'lucide-react';
 import { apiRequest, type Match, type Player, type Team } from '@/shared/api/client';
+import { useModelBacktest } from '@/shared/hooks/useModelBacktest';
 import { LoadingSpinner } from '@/shared/ui/LoadingSpinner';
 import {
   BarChartComponent,
   LineChartComponent,
-  PieChartComponent,
-  ProgressBar,
 } from '@/shared/ui/Charts';
 import { TeamMark } from '@/shared/ui/TeamMark';
 
@@ -26,21 +25,9 @@ interface PredictStats {
   totalPredictions: number;
   totalTrainingGames: number;
   modelVersion: string;
-  featureWeights?: Array<{ name: string; value: number }>;
 }
 
 type AnalyticsTab = 'model' | 'league' | 'schedule';
-
-const MODEL_WEIGHTS = [
-  { name: 'Сила сезона', value: 24 },
-  { name: 'Текущая форма', value: 19 },
-  { name: 'Личные встречи', value: 10 },
-  { name: 'Атака', value: 13 },
-  { name: 'Защита', value: 11 },
-  { name: 'Глубина состава', value: 10 },
-  { name: 'Темп', value: 8 },
-  { name: 'Домашняя площадка', value: 5 },
-];
 
 function getWinRate(team: Team) {
   const total = team.wins + team.losses;
@@ -126,6 +113,7 @@ function KpiCard({ label, value, hint, icon, accent, to }: KpiCardProps) {
 
 export const AnalyticsPage = () => {
   const navigate = useNavigate();
+  const backtest = useModelBacktest();
   const [stats, setStats] = useState<PredictStats | null>(null);
   const [teams, setTeams] = useState<Team[]>([]);
   const [players, setPlayers] = useState<Player[]>([]);
@@ -227,12 +215,7 @@ export const AnalyticsPage = () => {
       .map(([day, e]) => ({ day, count: e.count }));
   }, [matches]);
 
-  const finishedMatches = matches.filter((m) => m.status === 'finished').length;
   const trackedAccuracy = Math.round(stats?.accuracy ?? 0);
-  const rosterCoverage = Math.min(100, Math.round((players.length / Math.max(1, teams.length * 8)) * 100));
-  const scheduleReadiness = matches.length === 0 ? 0 : Math.round((finishedMatches / matches.length) * 100);
-  const dataDepth = Math.min(100, Math.round(((stats?.totalTrainingGames ?? 0) / 180) * 100));
-  const featureWeights = stats?.featureWeights?.length ? stats.featureWeights : MODEL_WEIGHTS;
 
   if (loading) {
     return (
@@ -251,7 +234,7 @@ export const AnalyticsPage = () => {
             <div className="flex flex-col gap-3">
               <span className="eyebrow">
                 <span className="dot" />
-                АНАЛИТИКА · {stats?.modelVersion || 'v1.0'}
+                АНАЛИТИКА · {stats?.modelVersion || '—'}
               </span>
               <h2>
                 ПУЛЬС <em>МОДЕЛИ</em>
@@ -277,7 +260,7 @@ export const AnalyticsPage = () => {
           >
             <KpiCard
               label="Точность"
-              value={`${trackedAccuracy}%`}
+              value={stats?.accuracy == null ? '—' : `${trackedAccuracy}%`}
               hint="по закрытым матчам"
               icon={<Target className="h-4 w-4" />}
               accent
@@ -291,8 +274,8 @@ export const AnalyticsPage = () => {
               to="/prediction/new"
             />
             <KpiCard
-              label="Матчи в базе"
-              value={formatRu(stats?.totalTrainingGames ?? 0)}
+              label="Обучающие матчи"
+              value={stats?.totalTrainingGames == null ? '—' : formatRu(stats.totalTrainingGames)}
               hint="обучающая выборка"
               icon={<RadarIcon className="h-4 w-4" />}
               to="/matches"
@@ -459,7 +442,7 @@ export const AnalyticsPage = () => {
             className="hidden font-mono text-[10px] uppercase sm:inline-flex"
             style={{ color: 'var(--text-3)', letterSpacing: '0.24em' }}
           >
-            Обновлено · сейчас
+            Архив SCORE
           </span>
         </div>
       </div>
@@ -468,100 +451,42 @@ export const AnalyticsPage = () => {
       <section className="section-tight">
         <div className="container-x">
           {tab === 'model' && (
-            <div className="grid gap-6 xl:grid-cols-[380px_minmax(0,1fr)]">
-              {/* Left rail — model health */}
-              <div className="panel h-full p-7">
-                <div className="mb-7 flex items-center gap-3">
-                  <div
-                    className="flex h-10 w-10 items-center justify-center rounded-md"
-                    style={{
-                      background: 'rgba(210,106,52,0.14)',
-                      color: 'var(--accent-strong)',
-                      border: '1px solid rgba(210,106,52,0.3)',
-                    }}
-                  >
-                    <Activity className="h-4 w-4" />
+            <div className="panel p-6 sm:p-8">
+              <h3 className="display-h text-2xl">Проверка на отложенных сезонах</h3>
+              {backtest?.status === 'available' ? (
+                <>
+                  <p className="mt-2 text-sm text-[var(--text-2)]">
+                    Для каждого тестового сезона нейросеть обучена на более ранних матчах.
+                    Отчёт от {new Date(backtest.generatedAt).toLocaleDateString('ru-RU')}.
+                  </p>
+                  <div className="mt-4 overflow-x-auto">
+                    <table className="w-full text-left text-sm">
+                      <thead>
+                        <tr className="border-b border-[var(--line)]">
+                          {['Метод', 'Матчи', 'Точность', 'Brier score', 'Log loss'].map((label) => (
+                            <th key={label} scope="col" className="px-3 py-2">{label}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {Object.entries(backtest.methods).map(([method, result]) => (
+                          <tr key={method} className="border-b border-[var(--line)] last:border-0">
+                            <th scope="row" className="px-3 py-2">{method === 'neural' ? 'Нейросеть' : 'Статистический'}</th>
+                            <td className="px-3 py-2">{result.sampleSize}</td>
+                            <td className="px-3 py-2">{(result.accuracy * 100).toFixed(1)}%</td>
+                            <td className="px-3 py-2">{result.brierScore.toFixed(3)}</td>
+                            <td className="px-3 py-2">{result.logLoss.toFixed(3)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
-                  <div>
-                    <p
-                      className="font-mono text-[10px] uppercase"
-                      style={{ color: 'var(--text-3)', letterSpacing: '0.28em' }}
-                    >
-                      Состояние
-                    </p>
-                    <h3 className="display-h" style={{ fontSize: 22, lineHeight: 1, marginTop: 4 }}>
-                      МОДЕЛЬ
-                    </h3>
-                  </div>
-                </div>
-
-                <div className="space-y-5">
-                  <ProgressBar value={trackedAccuracy} label="Точность прогнозов" />
-                  <ProgressBar value={dataDepth} label="Глубина данных" color="#d99a4f" />
-                  <ProgressBar value={rosterCoverage} label="Покрытие игроков" color="#36d399" />
-                  <ProgressBar value={scheduleReadiness} label="Готовность расписания" color="#e3b341" />
-                </div>
-
-                <div className="mt-8 space-y-1.5 border-t border-[var(--line)] pt-6">
-                  <DetailRow label="Версия модели" value={stats?.modelVersion || 'v1.0'} accent />
-                  <DetailRow label="Команды" value={String(teams.length)} />
-                  <DetailRow label="Факторы" value={String(featureWeights.length)} />
-                  <DetailRow
-                    label="Прогнозов в базе"
-                    value={formatRu(stats?.totalPredictions ?? 0)}
-                  />
-                </div>
-              </div>
-
-              {/* Right column — charts */}
-              <div className="grid gap-6 lg:grid-cols-2">
-                <PieChartComponent
-                  title="ВЕС ФАКТОРОВ"
-                  eyebrow="Структура решения"
-                  data={featureWeights}
-                  nameKey="name"
-                  valueKey="value"
-                />
-                <BarChartComponent
-                  title="СНИМОК ЗДОРОВЬЯ"
-                  eyebrow="Метрики системы"
-                  data={[
-                    { metric: 'Точность', value: trackedAccuracy },
-                    { metric: 'Игроки', value: rosterCoverage },
-                    { metric: 'База', value: dataDepth },
-                    { metric: 'Матчи', value: scheduleReadiness },
-                  ]}
-                  dataKey="value"
-                  xAxisKey="metric"
-                />
-                <div className="panel p-6 lg:col-span-2">
-                  <div className="mb-5">
-                    <p
-                      className="font-mono text-[10px] uppercase"
-                      style={{ color: 'var(--text-3)', letterSpacing: '0.28em' }}
-                    >
-                      Топ-факторы решения
-                    </p>
-                    <h3
-                      className="display-h mt-1.5"
-                      style={{ fontSize: 22, lineHeight: 1 }}
-                    >
-                      ЧТО ВЛИЯЕТ НА ПРОГНОЗ
-                    </h3>
-                  </div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    {featureWeights.slice(0, 8).map((factor, idx) => (
-                      <FactorRow
-                        key={factor.name}
-                        rank={idx + 1}
-                        name={factor.name}
-                        value={Number(factor.value)}
-                        max={Math.max(...featureWeights.map((f) => Number(f.value)))}
-                      />
-                    ))}
-                  </div>
-                </div>
-              </div>
+                </>
+              ) : (
+                <p role="status" className="mt-3 text-sm text-[var(--text-2)]">
+                  {backtest ? 'Отчёт по отложенным сезонам пока не опубликован.' : 'Загружаем отчёт…'}
+                </p>
+              )}
             </div>
           )}
 
@@ -757,83 +682,5 @@ export const AnalyticsPage = () => {
     </div>
   );
 };
-
-function DetailRow({ label, value, accent }: { label: string; value: string; accent?: boolean }) {
-  return (
-    <div className="flex items-baseline justify-between py-2">
-      <span
-        className="font-mono text-[10px] uppercase"
-        style={{ color: 'var(--text-3)', letterSpacing: '0.18em' }}
-      >
-        {label}
-      </span>
-      <span
-        className="font-display tab-num"
-        style={{
-          fontSize: accent ? 18 : 15,
-          color: accent ? 'var(--accent-strong)' : 'var(--text)',
-        }}
-      >
-        {value}
-      </span>
-    </div>
-  );
-}
-
-function FactorRow({
-  rank,
-  name,
-  value,
-  max,
-}: {
-  rank: number;
-  name: string;
-  value: number;
-  max: number;
-}) {
-  const pct = Math.max(4, (value / max) * 100);
-  return (
-    <div
-      className="rounded-md border p-3"
-      style={{ borderColor: 'var(--line)', background: 'var(--bg-2)' }}
-    >
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2.5">
-          <span
-            className="font-display tab-num"
-            style={{ fontSize: 14, color: 'var(--text-3)' }}
-          >
-            {String(rank).padStart(2, '0')}
-          </span>
-          <span
-            className="font-mono text-[11px] uppercase"
-            style={{ color: 'var(--text-2)', letterSpacing: '0.12em' }}
-          >
-            {name}
-          </span>
-        </div>
-        <span
-          className="font-display tab-num"
-          style={{ fontSize: 16, color: 'var(--accent-strong)' }}
-        >
-          {value}%
-        </span>
-      </div>
-      <div
-        className="mt-2 h-1 overflow-hidden rounded-full"
-        style={{ background: 'var(--surface-3)' }}
-      >
-        <div
-          className="h-full rounded-full"
-          style={{
-            width: `${pct}%`,
-            background:
-              'linear-gradient(90deg, var(--accent-strong), var(--accent-deep))',
-          }}
-        />
-      </div>
-    </div>
-  );
-}
 
 export default AnalyticsPage;

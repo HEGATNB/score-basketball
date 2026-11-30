@@ -3,11 +3,11 @@ from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from datetime import datetime
-from typing import List, Dict, Any
+from uuid import uuid4
+from typing import List
 
 from database import get_db
 from services.audit_service import AuditService
-from services.auth_service import AuthService
 from services.redis_service import redis_service
 from middleware.auth import require_admin
 import schemas
@@ -236,7 +236,7 @@ async def create_backup(
         request: Request,
         db: Session = Depends(get_db)
 ):
-    await require_admin(request)
+    admin = await require_admin(request)
 
     try:
         def check_table_exists(table_name: str) -> bool:
@@ -263,17 +263,13 @@ async def create_backup(
             db.commit()
 
         teams = db.execute(text("SELECT * FROM team")).fetchall()
-        users = db.execute(text("SELECT id, email, name, username, role, is_blocked, created_at FROM users")).fetchall()
-        matches = db.execute(text("SELECT * FROM game LIMIT 1000")).fetchall()
-        predictions = db.execute(text("SELECT * FROM predictions")).fetchall()
+        matches = db.execute(text("SELECT * FROM game ORDER BY game_date DESC NULLS LAST, game_id LIMIT 1000")).fetchall()
 
         backup_data = {
             "teams": [dict(row._mapping) for row in teams],
-            "users": [dict(row._mapping) for row in users],
             "matches": [dict(row._mapping) for row in matches],
-            "predictions": [dict(row._mapping) for row in predictions],
             "created_at": datetime.now().isoformat(),
-            "version": "1.0"
+            "version": "2.0",
         }
 
         import json
@@ -282,10 +278,10 @@ async def create_backup(
         backup_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "backups")
         os.makedirs(backup_dir, exist_ok=True)
 
-        filename = f"backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+        filename = f"backup_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex}.json"
         filepath = os.path.join(backup_dir, filename)
 
-        with open(filepath, 'w', encoding='utf-8') as f:
+        with open(filepath, 'x', encoding='utf-8') as f:
             json.dump(backup_data, f, ensure_ascii=False, indent=2, default=str)
 
         file_size = os.path.getsize(filepath)
@@ -310,7 +306,7 @@ async def create_backup(
 
         audit = AuditService(db)
         audit.log(
-            user_id=(await require_admin(request)).user_id,
+            user_id=admin.user_id,
             action="CREATE_BACKUP",
             entity="Backup",
             entity_id=backup_id,
@@ -332,7 +328,7 @@ async def create_backup(
         print(f"Error creating backup: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error creating backup: {str(e)}"
+            detail="Could not create snapshot"
         )
 
 # Получение списка бэкапов
@@ -369,114 +365,13 @@ async def get_backups(
         print(f"Error getting backups: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error getting backups: {str(e)}"
+            detail="Could not list snapshots"
         )
-
-# Восстановление из бэкапа
 
 @router.post("/restore/{backup_id}")
-async def restore_backup(
-        backup_id: int,
-        request: Request,
-        db: Session = Depends(get_db)
-):
+async def restore_backup(backup_id: int, request: Request):
     await require_admin(request)
-
-    # Восстановление выполняет TRUNCATE ... CASCADE и неполное (без password_hash,
-    # максимум 1000 матчей), поэтому в production оно отключено: использовать
-    # pg_dump или снимки Neon и восстанавливать только на staging.
-    from config import config
-    if config.is_production:
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="Restore is disabled in production. Use Neon snapshots or pg_dump."
-        )
-
-    try:
-        result = db.execute(
-            text("SELECT filename FROM backups WHERE id = :id"),
-            {"id": backup_id}
-        ).fetchone()
-
-        if not result:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Backup was not found"
-            )
-
-        import json
-        import os
-
-        backup_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "backups")
-        filepath = os.path.join(backup_dir, result[0])
-
-        if not os.path.exists(filepath):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Backup file was not found"
-            )
-
-        with open(filepath, 'r', encoding='utf-8') as f:
-            backup_data = json.load(f)
-
-        if "teams" in backup_data:
-            db.execute(text("TRUNCATE TABLE team RESTART IDENTITY CASCADE"))
-            db.execute(text("TRUNCATE TABLE users RESTART IDENTITY CASCADE"))
-            db.execute(text("TRUNCATE TABLE game RESTART IDENTITY CASCADE"))
-            db.execute(text("TRUNCATE TABLE predictions RESTART IDENTITY CASCADE"))
-
-            for team in backup_data["teams"]:
-                db.execute(
-                    text("""
-                        INSERT INTO team (id, full_name, abbreviation, nickname, city, state, year_founded)
-                        VALUES (:id, :full_name, :abbreviation, :nickname, :city, :state, :year_founded)
-                        ON CONFLICT (id) DO NOTHING
-                    """),
-                    team
-                )
-
-            for user in backup_data["users"]:
-                db.execute(
-                    text("""
-                        INSERT INTO users (id, email, name, username, role, is_blocked, created_at)
-                        VALUES (:id, :email, :name, :username, :role, :is_blocked, :created_at)
-                        ON CONFLICT (id) DO NOTHING
-                    """),
-                    user
-                )
-
-            for match in backup_data["matches"]:
-                db.execute(
-                    text("""
-                        INSERT INTO game (game_id, game_date, team_id_home, team_abbreviation_home, team_name_home, 
-                                          team_id_away, team_abbreviation_away, team_name_away, pts_home, pts_away, wl_home, wl_away)
-                        VALUES (:game_id, :game_date, :team_id_home, :team_abbreviation_home, :team_name_home,
-                                :team_id_away, :team_abbreviation_away, :team_name_away, :pts_home, :pts_away, :wl_home, :wl_away)
-                        ON CONFLICT (game_id) DO NOTHING
-                    """),
-                    match
-                )
-
-            db.commit()
-
-        audit = AuditService(db)
-        audit.log(
-            user_id=(await require_admin(request)).user_id,
-            action="RESTORE_BACKUP",
-            entity="Backup",
-            entity_id=backup_id,
-            details={"filename": result[0]},
-            ip_address=request.client.host if request.client else None
-        )
-
-        return {"message": "Backup restored successfully"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        db.rollback()
-        print(f"Error restoring backup: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error restoring backup: {str(e)}"
-        )
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="JSON snapshots are partial. Restore from a PostgreSQL backup on staging.",
+    )

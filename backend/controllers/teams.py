@@ -5,10 +5,16 @@ from typing import List, Optional
 from database import get_db
 import schemas
 from services.team_service import TeamService
+from services.form_service import team_form
 from services.audit_service import AuditService
 from middleware.auth import require_admin_or_operator, require_admin, get_current_user
 
 router = APIRouter()
+
+
+@router.get("/{team_id}/form")
+def get_team_form(team_id: int, season: str | None = Query(None, max_length=24), db: Session = Depends(get_db)):
+    return team_form(db, team_id, season)
 
 @router.get("", response_model=List[schemas.TeamResponse])
 @router.get("/", response_model=List[schemas.TeamResponse])

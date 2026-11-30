@@ -162,6 +162,7 @@ class MatchResultUpdate(BaseModel):
 
 class MatchResponse(MatchBase):
     id: int
+    game_id: Optional[str] = None
     home_score: Optional[int] = None
     away_score: Optional[int] = None
     home_team: TeamInfo
@@ -177,6 +178,7 @@ class MatchResponse(MatchBase):
 class PredictionRequest(BaseModel):
     team1_id: int = Field(..., alias="team1Id")
     team2_id: int = Field(..., alias="team2Id")
+    game_id: Optional[str] = Field(None, alias="gameId", min_length=1, max_length=80)
 
     class Config:
         populate_by_name = True

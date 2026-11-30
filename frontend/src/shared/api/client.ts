@@ -32,6 +32,7 @@ export interface Team {
 
 export interface Match {
   id: number;
+  gameId?: string;
   date: string;
   status: 'scheduled' | 'finished' | 'postponed';
   homeTeam: Team;
@@ -135,6 +136,8 @@ export interface Prediction {
   factors?: unknown;
 }
 
+export type PredictionPreview = Pick<Prediction, 'probabilityTeam1' | 'probabilityTeam2' | 'modelVersion'>;
+
 export interface AdminUser extends AuthUser {
   createdAt: string;
 }
@@ -233,19 +236,14 @@ function normalizeTeam(raw: any): Team {
 }
 
 function normalizeMatch(raw: any): Match {
-  let dateStr = raw?.date || new Date().toISOString();
-
-  try {
-    if (typeof dateStr === 'string' && dateStr.includes(' ') && !dateStr.includes('T')) {
-      const [datePart, timePart] = dateStr.split(' ');
-      dateStr = `${datePart}T${timePart}Z`;
-    }
-  } catch (e) {
-    console.warn('Error parsing date:', dateStr);
-  }
+  const rawDate = typeof raw?.date === 'string' ? raw.date.replace(' ', 'T') : '';
+  const dateStr = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(rawDate)
+    ? rawDate + 'Z'
+    : rawDate;
 
   return {
     id: Number(raw?.id || 0),
+    gameId: raw?.gameId ?? raw?.game_id ?? undefined,
     date: dateStr,
     status: raw?.status || 'scheduled',
     homeTeam: normalizeTeam(raw?.homeTeam || {
@@ -258,8 +256,8 @@ function normalizeMatch(raw: any): Match {
       name: raw?.away_team?.name || raw?.away_team_name,
       abbrev: raw?.away_team?.abbrev || raw?.away_team_abbrev
     }),
-    homeScore: raw?.home_score ?? null,
-    awayScore: raw?.away_score ?? null,
+    homeScore: raw?.homeScore ?? raw?.home_score ?? null,
+    awayScore: raw?.awayScore ?? raw?.away_score ?? null,
   };
 }
 
@@ -394,7 +392,7 @@ function normalizeByEndpoint(endpoint: string, payload: any): any {
     return normalizeUser(payload);
   }
 
-  if (endpoint.startsWith('/teams')) {
+  if (endpoint === '/teams' || endpoint.startsWith('/teams?') || /^\/teams\/\d+(?:\?|$)/.test(endpoint)) {
     return Array.isArray(payload) ? payload.map(normalizeTeam) : normalizeTeam(payload);
   }
 
@@ -413,7 +411,7 @@ function normalizeByEndpoint(endpoint: string, payload: any): any {
     endpoint === '/players' ||
     endpoint.startsWith('/players?') ||
     endpoint.startsWith('/players/team/') ||
-    /^\/players\/\d+/.test(endpoint)
+    /^\/players\/\d+(?:\?|$)/.test(endpoint)
   ) {
     return Array.isArray(payload) ? payload.map(normalizePlayer) : normalizePlayer(payload);
   }
@@ -498,7 +496,9 @@ export async function requestJson<T>(endpoint: string, options?: RequestInit, us
   });
 
   const text = await response.text();
-  const parsed = text ? JSON.parse(text) : null;
+  const parsed = text && (response.ok || response.headers.get('Content-Type')?.includes('json'))
+    ? JSON.parse(text)
+    : null;
 
   if (!response.ok) {
     if (response.status === 401) {
@@ -523,6 +523,21 @@ export async function requestJson<T>(endpoint: string, options?: RequestInit, us
 
 export async function apiRequest<T>(endpoint: string, options?: RequestInit, useCache = true): Promise<T> {
   return requestJson<T>(endpoint, options, useCache);
+}
+
+export async function downloadApiFile(endpoint: string, filename: string): Promise<void> {
+  const token = getToken();
+  const response = await fetch(buildUrl(endpoint), {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function clearCache() {

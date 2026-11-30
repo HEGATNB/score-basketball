@@ -47,7 +47,9 @@ class Config:
     if not JWT_SECRET:
         raise ValueError("JWT_SECRET must be set in the environment (see .env.example)!")
 
-    JWT_EXPIRES_IN = os.getenv("JWT_EXPIRES_IN", "7d")
+    JWT_EXPIRES_IN = os.getenv("JWT_EXPIRES_IN") or (
+        "1h" if os.getenv("ENVIRONMENT") == "production" else "7d"
+    )
 
     # Пути
     BASE_DIR = Path(__file__).resolve().parent
@@ -65,7 +67,10 @@ class Config:
         # Источник один — переменная окружения (список через запятую). Без wildcard.
         raw = os.getenv("ALLOWED_ORIGINS")
         if raw:
-            return [o.strip() for o in raw.split(",") if o.strip()]
+            origins = [o.strip() for o in raw.split(",") if o.strip()]
+            if "*" in origins:
+                raise ValueError("ALLOWED_ORIGINS must list explicit origins")
+            return origins
         if self.ENVIRONMENT == "production":
             # В production origins задаются явно; отсутствие списка — пустой allowlist.
             return []
@@ -88,7 +93,7 @@ class Config:
 config = Config()
 
 if config.is_production:
-    if not config.DATABASE_URL:
-        raise ValueError("DATABASE_URL must be set in production!")
-    if "postgresql://postgres:12345678@" in config.DATABASE_URL:
-        raise ValueError("Using default credentials in production is FORBIDDEN!")
+    if not os.getenv("DATABASE_URL") and not all(os.getenv(key) for key in ("DB_HOST", "DB_USER", "DB_NAME", "DB_PASSWORD")):
+        raise ValueError("Set DATABASE_URL or explicit PostgreSQL connection settings in production")
+    if config.JWT_SECRET == "change-me-to-a-long-random-secret":
+        raise ValueError("Replace the example JWT secret before running in production")

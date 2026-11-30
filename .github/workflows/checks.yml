@@ -9,6 +9,20 @@ jobs:
   backend:
     name: Backend (compile + pip-audit)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: score_test
+          POSTGRES_USER: score_test
+          POSTGRES_PASSWORD: score_ci_fixture
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U score_test -d score_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,13 +36,20 @@ jobs:
           pip install -r backend/requirements.txt
       - name: Syntax check
         run: python -m compileall backend
+      - name: Integration and security regression tests
+        working-directory: backend
+        env:
+          SCORE_TEST_DATABASE_URL: postgresql://score_test:score_ci_fixture@127.0.0.1:5432/score_test
+        run: python -m unittest discover -s tests -v
       - name: Dependency audit (pip-audit)
         run: |
           pip install pip-audit
           pip install --upgrade setuptools
-          # PYSEC-2026-1805 (protobuf) is transitively pinned by tensorflow==2.16.1;
-          # fixing it requires a TensorFlow upgrade, tracked separately.
-          pip-audit --ignore-vuln PYSEC-2026-1805
+          pip-audit
+      - name: Static security checks
+        run: |
+          pip install bandit
+          bandit -r backend -x backend/tests --severity-level high --confidence-level high
 
   frontend:
     name: Frontend (build + npm audit)
@@ -45,13 +66,12 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install dependencies
         run: npm ci
+      - name: Type check
+        run: npm run typecheck
       - name: Build
         run: npm run build
       - name: Dependency audit (npm)
-        # Audit shipped (production) dependencies only: the remaining high-severity
-        # advisories are in build-time devDependencies (vite/esbuild/rollup/postcss/
-        # browserslist chain) that are not part of the deployed bundle.
-        run: npm audit --omit=dev --audit-level=high
+        run: npm audit --audit-level=moderate
 
   secrets:
     name: Secret scanning (gitleaks)

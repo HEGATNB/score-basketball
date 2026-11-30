@@ -6,12 +6,11 @@ import {
   Database,
   Download,
   HardDriveDownload,
-  RefreshCcw,
   Shield,
   Users,
 } from 'lucide-react';
 import { useAuth } from '@/app/providers/AuthProvider';
-import { apiRequest, type AdminUser, type AuditLog, type Backup } from '@/shared/api/client';
+import { apiRequest, downloadApiFile, type AdminUser, type AuditLog, type Backup } from '@/shared/api/client';
 import { Glass } from '@/shared/ui/Glass';
 import { Chip } from '@/shared/ui/Chip';
 import { LoadingSpinner } from '@/shared/ui/LoadingSpinner';
@@ -26,6 +25,21 @@ interface AdminStats {
   accuracy: number | null;
   lastBackupAt: string | null;
 }
+
+interface ImportStatus {
+  import_state: 'fresh' | 'stale' | 'failed' | 'unknown';
+  last_data_update: { success: boolean; timestamp: string; failed?: number } | null;
+  last_successful_import: string | null;
+  latest_game_date: string | null;
+  next_data_update: string | null;
+}
+
+const importStatusLabels: Record<ImportStatus['import_state'], string> = {
+  fresh: 'Импорт актуален',
+  stale: 'Обновление просрочено',
+  failed: 'Ошибка импорта',
+  unknown: 'Ожидаем первый импорт',
+};
 
 type AdminTab = 'overview' | 'users' | 'logs' | 'backups';
 
@@ -58,6 +72,7 @@ export const AdminPage = () => {
   const navigate = useNavigate();
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [stats, setStats] = useState<AdminStats | null>(null);
+  const [importStatus, setImportStatus] = useState<ImportStatus | null>(null);
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [backups, setBackups] = useState<Backup[]>([]);
@@ -79,7 +94,12 @@ export const AdminPage = () => {
       setNotice(null);
       try {
         if (activeTab === 'overview') {
-          setStats(await apiRequest<AdminStats>('/admin/stats', undefined, false));
+          const [overview, freshness] = await Promise.all([
+            apiRequest<AdminStats>('/admin/stats', undefined, false),
+            apiRequest<ImportStatus>('/admin/update-status', undefined, false).catch(() => null),
+          ]);
+          setStats(overview);
+          setImportStatus(freshness);
           return;
         }
         if (activeTab === 'users') {
@@ -111,6 +131,18 @@ export const AdminPage = () => {
     setBackups(await apiRequest<Backup[]>('/admin/backups', undefined, false));
   };
 
+  const handleExportReport = async () => {
+    setBusyKey('export-report');
+    setNotice(null);
+    try {
+      await downloadApiFile('/v1/operations/report.csv', 'score-operations.csv');
+    } catch {
+      setNotice({ type: 'error', message: 'Не удалось скачать отчёт импорта.' });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const handleCreateBackup = async () => {
     setBusyKey('create-backup');
     setNotice(null);
@@ -118,26 +150,10 @@ export const AdminPage = () => {
       const backup = await apiRequest<Backup>('/admin/backup', { method: 'POST' }, false);
       await Promise.all([loadBackups(), loadOverview()]);
       setActiveTab('backups');
-      setNotice({ type: 'success', message: `Резервная копия создана: ${backup.filename}` });
+      setNotice({ type: 'success', message: `Снимок создан: ${backup.filename}` });
     } catch (e) {
       console.error(e);
-      setNotice({ type: 'error', message: 'Не удалось создать резервную копию.' });
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const handleRestoreBackup = async (backup: Backup) => {
-    if (!window.confirm(`Восстановить ${backup.filename}? Текущая база данных будет перезаписана.`)) return;
-    setBusyKey(`restore-${backup.id}`);
-    setNotice(null);
-    try {
-      await apiRequest(`/admin/restore/${backup.id}`, { method: 'POST' }, false);
-      await Promise.all([loadBackups(), loadOverview()]);
-      setNotice({ type: 'success', message: `База восстановлена из копии: ${backup.filename}` });
-    } catch (e) {
-      console.error(e);
-      setNotice({ type: 'error', message: 'Не удалось восстановить резервную копию.' });
+      setNotice({ type: 'error', message: 'Не удалось создать снимок.' });
     } finally {
       setBusyKey(null);
     }
@@ -202,7 +218,7 @@ export const AdminPage = () => {
             Центр <span className="text-gradient-court">управления</span>.
           </h1>
           <p className="mt-6 max-w-2xl font-sans-display text-base leading-relaxed text-cream-300">
-            Пользователи, аудит, резервные копии и состояние системы собраны в чистые панели для модерации
+            Управление пользователями, журнал аудита, снимки данных и состояние импорта
             и обслуживания проекта.
           </p>
 
@@ -213,7 +229,7 @@ export const AdminPage = () => {
               className="btn btn-primary disabled:cursor-not-allowed disabled:opacity-60"
             >
               <HardDriveDownload className="h-4 w-4" />
-              {busyKey === 'create-backup' ? 'Создаём...' : 'Новая копия'}
+              {busyKey === 'create-backup' ? 'Создаём...' : 'Новый снимок'}
             </button>
             <button onClick={() => setActiveTab('users')} className="btn btn-secondary">
               <Users className="h-4 w-4" />
@@ -232,7 +248,7 @@ export const AdminPage = () => {
                 ['overview', 'Обзор', Activity],
                 ['users', 'Пользователи', Users],
                 ['logs', 'Аудит', Database],
-                ['backups', 'Копии', Download],
+                ['backups', 'Снимки', Download],
               ] as const
             ).map(([tabId, label, Icon]) => (
               <button
@@ -292,6 +308,38 @@ export const AdminPage = () => {
                   ))}
                 </div>
 
+                <Glass rounded="2xl" className="p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <h3 className="font-sans-display text-lg text-cream-50">Импорт матчей ESPN</h3>
+                    <Chip variant={importStatus?.import_state === 'fresh' ? 'mint' :
+                      importStatus?.import_state === 'failed' ? 'court' : 'gold'}>
+                      {importStatus ? importStatusLabels[importStatus.import_state] : 'Статус недоступен'}
+                    </Chip>
+                  </div>
+                  <dl className="mt-4 grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
+                    {[
+                      ['Последний успешный импорт', importStatus?.last_successful_import],
+                      ['Последняя попытка', importStatus?.last_data_update?.timestamp],
+                      ['Последний матч с результатом', importStatus?.latest_game_date],
+                      ['Следующее обновление', importStatus?.next_data_update],
+                    ].map(([label, time]) => (
+                      <div key={label}>
+                        <dt className="text-cream-300">{label}</dt>
+                        <dd className="mt-1 font-mono text-cream-50">{formatDateTime(time)}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  {!!importStatus?.last_data_update?.failed && (
+                    <p className="mt-4 text-sm text-signal-gold">
+                      Записей вне импорта по результатам проверки: {importStatus.last_data_update.failed}
+                    </p>
+                  )}
+                  <button type="button" className="btn btn-secondary mt-5" onClick={handleExportReport}
+                    disabled={busyKey === 'export-report'}>
+                    <Download className="h-4 w-4" /> Отчёт за 7 дней CSV
+                  </button>
+                </Glass>
+
                 <div className="grid gap-6 lg:grid-cols-[1fr_400px]">
                   <Glass rounded="3xl" className="overflow-hidden">
                     <div className="border-b border-cream-100/6 p-6">
@@ -305,8 +353,8 @@ export const AdminPage = () => {
                         ['Матчи в базе', stats?.totalMatches ?? 0],
                         ['Игроки в базе', stats?.totalPlayers ?? 0],
                         ['Прогнозы в базе', stats?.totalPredictions ?? 0],
-                        ['Резервные копии', stats?.totalBackups ?? 0],
-                        ['Последняя копия', formatDateTime(stats?.lastBackupAt)],
+                        ['Снимки данных', stats?.totalBackups ?? 0],
+                        ['Последний снимок', formatDateTime(stats?.lastBackupAt)],
                         ['Точность модели', `${Math.round(stats?.accuracy ?? 0)}%`],
                       ].map(([label, value]) => (
                         <div key={label} className="flex items-center justify-between p-5">
@@ -328,7 +376,7 @@ export const AdminPage = () => {
                         className="btn btn-primary justify-center disabled:cursor-not-allowed disabled:opacity-60"
                       >
                         <Download className="h-4 w-4" />
-                        {busyKey === 'create-backup' ? 'Создаём...' : 'Создать копию'}
+                        {busyKey === 'create-backup' ? 'Создаём...' : 'Создать снимок'}
                       </button>
                       <button onClick={() => setActiveTab('logs')} className="btn btn-secondary justify-center">
                         <Database className="h-4 w-4" />
@@ -459,11 +507,11 @@ export const AdminPage = () => {
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div>
                       <p className="font-sans-display text-[10px] uppercase tracking-[0.32em] text-cream-400">
-                        Резервные копии
+                        Снимки данных
                       </p>
-                      <h3 className="display mt-2 text-3xl text-cream-50">Создать резервную копию базы</h3>
+                      <h3 className="display mt-2 text-3xl text-cream-50">Создать частичный снимок данных</h3>
                       <p className="mt-2 max-w-md font-sans-display text-sm text-cream-300">
-                        Создавай восстановимые резервные копии базы данных напрямую через административный API.
+                        JSON-снимок включает команды и до 1000 последних матчей. Для восстановления базы используйте полный бэкап PostgreSQL.
                       </p>
                     </div>
                     <button
@@ -472,7 +520,7 @@ export const AdminPage = () => {
                       className="btn btn-primary disabled:cursor-not-allowed disabled:opacity-60"
                     >
                       <Download className="h-4 w-4" />
-                      {busyKey === 'create-backup' ? 'Создаём...' : 'Новая копия'}
+                      {busyKey === 'create-backup' ? 'Создаём...' : 'Новый снимок'}
                     </button>
                   </div>
                 </Glass>
@@ -480,7 +528,7 @@ export const AdminPage = () => {
                 <Glass rounded="3xl" className="overflow-hidden">
                   {backups.length === 0 ? (
                     <div className="p-8 text-center font-sans-display text-sm text-cream-400">
-                      Резервных копий пока нет.
+                      Снимков пока нет.
                     </div>
                   ) : (
                     <div className="divide-y divide-cream-100/6">
@@ -496,17 +544,7 @@ export const AdminPage = () => {
                               <span>{backup.type}</span>
                             </div>
                           </div>
-                          <div className="flex items-center gap-3">
-                            <Chip variant="mint">{formatBackupStatus(backup.status)}</Chip>
-                            <button
-                              onClick={() => handleRestoreBackup(backup)}
-                              disabled={busyKey === `restore-${backup.id}`}
-                              className="btn btn-secondary disabled:cursor-not-allowed disabled:opacity-50"
-                            >
-                              <RefreshCcw className="h-3.5 w-3.5" />
-                              {busyKey === `restore-${backup.id}` ? 'Восстанавливаем...' : 'Восстановить'}
-                            </button>
-                          </div>
+                          <Chip variant="mint">{formatBackupStatus(backup.status)}</Chip>
                         </div>
                       ))}
                     </div>

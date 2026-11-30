@@ -13,14 +13,14 @@ class PredictionRepository(BaseRepository):
     # Создание нового предсказания
     def create(self, user_id: int, team1_id: int, team2_id: int,
                prob1: float, prob2: float, score1: int, score2: int,
-               confidence: float, model_version: str, features: Dict = None) -> int:
+               confidence: float, model_version: str, features: Dict = None, game_id: str | None = None) -> int:
         features_json = json.dumps(features) if features else None
         query = """
             INSERT INTO predictions 
             (user_id, team1_id, team2_id, probability_team1, probability_team2,
-             expected_score_team1, expected_score_team2, confidence, model_version, features, created_at)
+             expected_score_team1, expected_score_team2, confidence, model_version, features, game_id, created_at)
             VALUES (:user_id, :team1_id, :team2_id, :prob1, :prob2, :score1, :score2, 
-                    :confidence, :model_version, :features, NOW())
+                    :confidence, :model_version, :features, :game_id, NOW())
             RETURNING id
         """
         params = {
@@ -33,7 +33,8 @@ class PredictionRepository(BaseRepository):
             "score2": score2,
             "confidence": confidence,
             "model_version": model_version,
-            "features": features_json
+            "features": features_json,
+            "game_id": game_id,
         }
         result = self._execute_with_commit(query, params)
         return result.scalar()
@@ -98,14 +99,14 @@ class PredictionRepository(BaseRepository):
             SELECT 
                 COUNT(*) as total,
                 SUM(CASE 
-                    WHEN (p.probability_team1 > 50 AND g.wl_home = 'W') OR
-                         (p.probability_team1 < 50 AND g.wl_away = 'W')
+                    WHEN (p.probability_team1 >= 50 AND g.pts_home > g.pts_away) OR
+                         (p.probability_team1 < 50 AND g.pts_away > g.pts_home)
                     THEN 1 ELSE 0 
                 END) as correct
             FROM predictions p
-            JOIN game g ON (CAST(p.team1_id AS TEXT) = g.team_id_home 
-                        AND CAST(p.team2_id AS TEXT) = g.team_id_away)
-            WHERE g.wl_home IS NOT NULL
+            JOIN game g ON g.game_id = p.game_id
+            WHERE g.pts_home > 0 AND g.pts_away > 0 AND g.pts_home <> g.pts_away
+              AND p.probability_team1 BETWEEN 0 AND 100
         """
         result = self._fetch_one(query)
         if result and result.get("total", 0) > 0:

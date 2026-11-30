@@ -17,12 +17,12 @@ services:
     image: redis:7-alpine
     # Порт не публикуется наружу — доступ только из app_network; пароль обязателен.
     environment:
-      - REDIS_PASSWORD=${REDIS_PASSWORD:-score_redis_change_me}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD before starting Compose}
     volumes:
       - redis_data:/data
-    command: sh -c "redis-server --appendonly yes --requirepass $$REDIS_PASSWORD"
+    command: ["sh", "-c", 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"']
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a $$REDIS_PASSWORD ping | grep -q PONG"]
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
       interval: 10s
       timeout: 5s
       retries: 5
@@ -38,7 +38,7 @@ services:
     environment:
       - DB_HOST=host.docker.internal
       - REDIS_HOST=redis
-      - REDIS_PASSWORD=${REDIS_PASSWORD:-score_redis_change_me}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD before starting Compose}
     depends_on:
       - redis
     volumes:

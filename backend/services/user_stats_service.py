@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text
@@ -19,6 +20,21 @@ LAST_N_FOR_SPARK = 20
 # Границы категорий уверенности
 HIGH_CONF_MIN = 65.0
 LOW_CONF_MAX = 55.0
+MIN_PROBABILITY_SAMPLE = 5
+
+
+def probability_metrics(rows):
+    samples = [
+        (r["probability_team1"] / 100, int(r["actual_winner_id"] == str(r["team1_id"])))
+        for r in rows
+        if r["actual_winner_id"] is not None and r["probability_team1"] is not None
+    ]
+    n = len(samples)
+    if n < MIN_PROBABILITY_SAMPLE:
+        return {"sampleSize": n, "minimumSample": MIN_PROBABILITY_SAMPLE, "brierScore": None, "logLoss": None}
+    brier = sum((p - y) ** 2 for p, y in samples) / n
+    loss = -sum(math.log(max(1e-12, p if y else 1 - p)) for p, y in samples) / n
+    return {"sampleSize": n, "minimumSample": MIN_PROBABILITY_SAMPLE, "brierScore": round(brier, 4), "logLoss": round(loss, 4)}
 
 
 def _outcome_xp(correct: bool, confidence: float, is_underdog_pick: bool) -> int:
@@ -61,8 +77,7 @@ class UserStatsService:
     # ---------- единичная загрузка данных ----------
 
     def _fetch_predictions_with_outcomes(self, user_id: int) -> List[Dict[str, Any]]:
-        """Загружает прогнозы пользователя и сопоставляет их с завершёнными матчами.
-        Возвращает записи от старых к новым."""
+        """Загружает прогнозы пользователя и итог явно выбранного матча."""
         query = text("""
             WITH pred AS (
                 SELECT
@@ -75,6 +90,8 @@ class UserStatsService:
                     p.confidence,
                     p.expected_score_team1,
                     p.expected_score_team2,
+                    p.game_id AS fixture_id,
+                    p.model_version,
                     p.created_at,
                     CASE
                         WHEN p.probability_team1 >= p.probability_team2 THEN p.team1_id
@@ -96,27 +113,10 @@ class UserStatsService:
                 t2.full_name AS team2_name,
                 t2.abbreviation AS team2_abbrev
             FROM pred
-            LEFT JOIN LATERAL (
-                SELECT g.*
-                FROM game g
-                WHERE
-                    (
-                        (g.team_id_home = CAST(pred.team1_id AS TEXT)
-                         AND g.team_id_away = CAST(pred.team2_id AS TEXT))
-                        OR
-                        (g.team_id_home = CAST(pred.team2_id AS TEXT)
-                         AND g.team_id_away = CAST(pred.team1_id AS TEXT))
-                    )
-                    AND g.pts_home IS NOT NULL
-                    AND g.pts_away IS NOT NULL
-                    AND NULLIF(g.game_date, '')::timestamp >= pred.created_at - INTERVAL '7 days'
-                    AND NULLIF(g.game_date, '')::timestamp <= pred.created_at + INTERVAL '90 days'
-                ORDER BY NULLIF(g.game_date, '')::timestamp ASC
-                LIMIT 1
-            ) g ON TRUE
+            LEFT JOIN game g ON g.game_id = pred.fixture_id
             LEFT JOIN team t1 ON CAST(pred.team1_id AS TEXT) = t1.id
             LEFT JOIN team t2 ON CAST(pred.team2_id AS TEXT) = t2.id
-            ORDER BY pred.created_at ASC
+            ORDER BY pred.created_at ASC, pred.id ASC
         """)
         rows = self.db.execute(query, {"user_id": user_id}).fetchall()
 
@@ -134,18 +134,21 @@ class UserStatsService:
             away_id = d.get("team_id_away")
 
             actual_winner_id = None
-            if pts_home is not None and pts_away is not None:
+            if pts_home and pts_away:
                 try:
                     if int(pts_home) > int(pts_away):
-                        actual_winner_id = home_id
+                        actual_winner_id = str(home_id)
                     elif int(pts_away) > int(pts_home):
-                        actual_winner_id = away_id
+                        actual_winner_id = str(away_id)
                 except (TypeError, ValueError):
                     actual_winner_id = None
 
             predicted_id = str(d["predicted_winner_id"])
             correct: Optional[bool]
-            if actual_winner_id is None:
+            probability = d["probability_team1"]
+            if probability is not None and not 0 <= probability <= 100:
+                probability = None
+            if actual_winner_id is None or probability is None:
                 correct = None
             else:
                 correct = actual_winner_id == predicted_id
@@ -169,6 +172,9 @@ class UserStatsService:
                 "team1_abbrev": d.get("team1_abbrev"),
                 "team2_name": d.get("team2_name"),
                 "team2_abbrev": d.get("team2_abbrev"),
+                "fixture_id": d.get("fixture_id"),
+                "model_version": d.get("model_version"),
+                "probability_team1": probability,
                 "predicted_winner_id": predicted_id,
                 "actual_winner_id": actual_winner_id,
                 "correct": correct,
@@ -176,7 +182,7 @@ class UserStatsService:
                 "is_underdog_pick": is_underdog_pick,
                 "xp": xp,
                 "created_at": d["created_at"].isoformat() if d.get("created_at") else None,
-                "game_date": d["game_date"].isoformat() if d.get("game_date") else None,
+                "game_date": str(d["game_date"]) if d.get("game_date") else None,
                 "pts_home": pts_home,
                 "pts_away": pts_away,
             })
@@ -201,7 +207,10 @@ class UserStatsService:
 
     # ---------- публичный интерфейс ----------
 
-    def get_user_stats(self, user_id: int) -> Dict[str, Any]:
+    def get_prediction_history(self, user_id: int):
+        return list(reversed(self._fetch_predictions_with_outcomes(user_id)))
+
+    def get_user_stats(self, user_id: int, *, include_rank=True) -> Dict[str, Any]:
         rows = self._fetch_predictions_with_outcomes(user_id)
 
         total = len(rows)
@@ -237,13 +246,15 @@ class UserStatsService:
             return {"n": len(rows_subset), "correct": c, "pct": round(c / len(rows_subset) * 100, 1)}
 
         # Место в таблице лидеров
-        rank = self._rank_for_user(user_id, total_xp)
+        rank = self._rank_for_user(user_id) if include_rank else None
 
         return {
             "user_id": user_id,
             "totalPredictions": total,
             "completedPredictions": len(completed),
             "correctPredictions": len(correct),
+            "unresolvedPredictions": total - len(completed),
+            "probabilityMetrics": probability_metrics(completed),
             "accuracy": round(accuracy, 1),
             "currentStreak": streak["current"],
             "bestStreak": streak["best"],
@@ -273,10 +284,10 @@ class UserStatsService:
 
         board: List[Dict[str, Any]] = []
         for u in users:
-            stats = self.get_user_stats(u._mapping["id"])
+            stats = self.get_user_stats(u._mapping["id"], include_rank=False)
             board.append({
                 "userId": u._mapping["id"],
-                "username": u._mapping["username"] or (u._mapping["email"] or "").split("@")[0],
+                "username": u._mapping["username"] or f"player-{u._mapping['id']}",
                 "name": u._mapping["name"] or u._mapping["username"],
                 "totalPredictions": stats["totalPredictions"],
                 "accuracy": stats["accuracy"],
@@ -290,24 +301,8 @@ class UserStatsService:
 
         return board[:limit]
 
-    def _rank_for_user(self, user_id: int, user_xp: int) -> Optional[int]:
-        """Быстро определяет место по числу пользователей с большим количеством опыта.
-        Сейчас опыт пересчитывается для каждого пользователя; при росте базы стоит добавить кеш."""
+    def _rank_for_user(self, user_id: int) -> Optional[int]:
         try:
-            users = self.db.execute(text("""
-                SELECT u.id FROM users u
-                JOIN predictions p ON p.user_id = u.id
-                GROUP BY u.id
-                HAVING COUNT(p.id) > 0
-            """)).fetchall()
-            higher = 0
-            for u in users:
-                other_id = u._mapping["id"]
-                if other_id == user_id:
-                    continue
-                # Повторный расчёт опыта затратен, поэтому пока откладываем его до необходимости.
-                # Позицию возвращаем после формирования полного рейтинга.
-            # Проще сформировать весь рейтинг (пользователей пока немного) и найти свою позицию
             board = self.get_leaderboard_no_recurse()
             for row in board:
                 if row["userId"] == user_id:
@@ -338,7 +333,7 @@ class UserStatsService:
             accuracy = (len(correct) / len(completed) * 100.0) if completed else 0.0
             out.append({
                 "userId": uid,
-                "username": u._mapping["username"] or (u._mapping["email"] or "").split("@")[0],
+                "username": u._mapping["username"] or f"player-{uid}",
                 "totalPredictions": len(rows),
                 "totalXp": total_xp,
                 "accuracy": round(accuracy, 1),

@@ -5,6 +5,8 @@ import { apiRequest, type Match } from '@/shared/api/client';
 import { TeamMark } from '@/shared/ui/TeamMark';
 import { LoadingSpinner } from '@/shared/ui/LoadingSpinner';
 import { MatchLiveStats } from '@/shared/ui/MatchLiveStats';
+import { downloadMatchReminder } from '@/shared/lib/calendar';
+import { useT } from '@/shared/i18n';
 
 function formatDate(date: string) {
   try {
@@ -27,6 +29,7 @@ function formatTime(date: string) {
 }
 
 export const MatchPage = () => {
+  const t = useT();
   const { matchId } = useParams();
   const [match, setMatch] = useState<Match | null>(null);
   const [loading, setLoading] = useState(true);
@@ -88,6 +91,11 @@ export const MatchPage = () => {
             {formatDate(match.date)}
           </span>
           <span className="tag">{formatTime(match.date)}</span>
+          {match.status === 'scheduled' && Date.parse(match.date) > Date.now() && (
+            <button type="button" className="btn btn-secondary" onClick={() => downloadMatchReminder(match)}>
+              {t('favorites.reminder')}
+            </button>
+          )}
         </div>
 
         <h1
@@ -231,13 +239,17 @@ export const MatchPage = () => {
                 className="font-mono text-[10px] uppercase text-[var(--text-3)]"
                 style={{ letterSpacing: '0.22em' }}
               >
-                ИИ-прогноз
+                Прогноз матча
               </span>
             </div>
             <p className="mt-5 font-display text-2xl uppercase">Сделай прогноз</p>
             <p className="mt-2 text-sm text-[var(--text-3)]">Запусти модель на этот матчап.</p>
             <Link
-              to={`/prediction/new?team1=${match.homeTeam.id}&team2=${match.awayTeam.id}`}
+              to={`/prediction/new?${new URLSearchParams({
+                team1: String(match.homeTeam.id),
+                team2: String(match.awayTeam.id),
+                ...(!isFinished && match.gameId ? { gameId: match.gameId } : {}),
+              })}`}
               className="btn btn-primary mt-6"
             >
               <Sparkles className="h-4 w-4" />

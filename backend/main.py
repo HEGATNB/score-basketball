@@ -1,5 +1,5 @@
 from controllers import admin
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import numpy as np
@@ -11,12 +11,13 @@ from datetime import datetime
 from typing import Optional
 from pathlib import Path
 from controllers import auth, teams, matches, predictions, players, home, live
-from scripts.update_data import update_db_with_new_games
 from database import engine, Base, get_db
 from sqlalchemy.orm import Session
 from scheduler import data_updater
 from services.model_metrics_service import ModelMetricsService
 from config import config
+from middleware.auth import require_admin_or_operator
+from services.csv_export import csv_attachment
 import atexit
 
 try:
@@ -42,7 +43,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=config.ALLOWED_ORIGINS,
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -56,7 +57,7 @@ scaler_away = None         # Текущая версия: отдельный sca
 team_emas = {}
 teams_df = None
 STATS = ['pts', 'reb', 'ast', 'stl', 'blk', 'tov', 'pf', 'fg_pct', 'fg3_pct', 'ft_pct']
-MODEL_DIR = os.getenv("MODEL_DIR", "./models")
+MODEL_DIR = config.MODEL_DIR
 
 
 
@@ -90,7 +91,7 @@ def load_artifacts():
         return
 
     try:
-        model = load_model(model_path)
+        model = load_model(model_path, compile=False)
 
         # Сначала используем пару scaler, созданную текущей версией обучения.
         # Для старых артефактов используем резервный единый scaler.pkl.
@@ -199,73 +200,94 @@ async def neural_retrain(request: Request, background_tasks: BackgroundTasks):
 
 
 async def retrain_task():
-    try:
-        from scripts.train_model import train_model
-
-        loop = asyncio.get_event_loop()
-        print("Starting data update...")
-        await loop.run_in_executor(None, update_db_with_new_games, None, 7)
-        print("Data updated. Starting model training...")
-        await loop.run_in_executor(None, train_model, None)
-        print("Model trained. Reloading artifacts...")
-        load_artifacts()
-        print("Retraining completed successfully")
-    except Exception as e:
-        print(f"Error during retraining: {e}")
+    await data_updater.update_data_daily()
+    result = await data_updater.retrain_model_weekly()
+    if result["success"]:
+        await asyncio.to_thread(load_artifacts)
 
 
 # Эндпоинты со статистикой модели
+
+@app.get("/api/model/backtest")
+def get_model_backtest():
+    import json
+    report_path = Path(config.MODEL_DIR) / "backtest_metrics.json"
+    try:
+        return json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "unavailable"}
 
 @app.get("/api/model/metrics/latest")
 async def get_latest_model_metrics():
     try:
         from database import SessionLocal
-        db = SessionLocal()
-        metrics_service = ModelMetricsService(db)
-        metrics = metrics_service.get_latest_metrics()
-        db.close()
+        with SessionLocal() as db:
+            metrics = ModelMetricsService(db).get_latest_metrics()
 
         if metrics:
-            return metrics
+            return {key: value for key, value in metrics.items() if key not in ("error_message", "metadata")}
         return {"message": "Model metrics not found"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error getting metrics: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not load model metrics") from None
 
 
 @app.get("/api/model/metrics/history")
-async def get_model_metrics_history(limit: int = 10):
+async def get_model_metrics_history(limit: int = Query(10, ge=1, le=100)):
     try:
         from database import SessionLocal
-        db = SessionLocal()
-        metrics_service = ModelMetricsService(db)
-        history = metrics_service.get_metrics_history(limit)
-        db.close()
-        return history
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error getting history: {str(e)}")
+        with SessionLocal() as db:
+            history = ModelMetricsService(db).get_metrics_history(limit)
+        return [
+            {key: value for key, value in entry.items() if key not in ("error_message", "metadata")}
+            for entry in history
+        ]
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not load model history") from None
 
 
 @app.get("/api/model/metrics/stats")
 async def get_model_stats():
     try:
         from database import SessionLocal
-        db = SessionLocal()
-        metrics_service = ModelMetricsService(db)
-        stats = metrics_service.get_model_stats()
-        db.close()
-        return stats
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error getting stats: {str(e)}")
+        with SessionLocal() as db:
+            return ModelMetricsService(db).get_model_stats()
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not load model statistics") from None
 
 
 # Эндпоинты для администраторов
 
-@app.get("/api/admin/update-status")
-async def get_update_status(request: Request):
-    from middleware.auth import require_admin
-    await require_admin(request)
-
+@app.get("/api/admin/update-status", dependencies=[Depends(require_admin_or_operator)])
+def get_update_status():
     return data_updater.get_status()
+
+
+@app.get("/api/v1/operations/report", dependencies=[Depends(require_admin_or_operator)])
+def get_operations_report():
+    return data_updater.get_operations_report()
+
+
+@app.get("/api/v1/operations/report.csv", dependencies=[Depends(require_admin_or_operator)])
+def export_operations_report():
+    report = data_updater.get_operations_report()
+    return csv_attachment("score-operations.csv", report.keys(), [report.values()])
+
+
+@app.get("/api/v1/operations/metrics", dependencies=[Depends(require_admin_or_operator)])
+def get_operations_metrics():
+    status = data_updater.get_status()
+    rows = ["# TYPE score_import_state gauge"]
+    for name in ("fresh", "failed", "stale", "unknown"):
+        rows.append(f'score_import_state{{state="{name}"}} {int(status["import_state"] == name)}')
+    for short_name, field in (
+        ("last_success_timestamp_seconds", "last_successful_import"),
+        ("latest_final_game_timestamp_seconds", "latest_game_date"),
+    ):
+        value = status[field]
+        if value:
+            metric = f"score_import_{short_name}"
+            rows.extend([f"# TYPE {metric} gauge", f"{metric} {datetime.fromisoformat(value).timestamp()}"])
+    return Response("\n".join(rows) + "\n", media_type="text/plain; version=0.0.4")
 
 
 @app.post("/api/admin/force-data-update")

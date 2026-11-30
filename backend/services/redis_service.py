@@ -1,16 +1,31 @@
 import redis
+from collections import OrderedDict
+from hashlib import sha256
 import json
 import logging
+from threading import Lock
+from time import monotonic
 from typing import Optional, Any, Dict, List
 from datetime import datetime, timedelta
 from config import config
 
 logger = logging.getLogger(__name__)
+RATE_WINDOW = """
+local attempts = redis.call('INCR', KEYS[1])
+local ttl = redis.call('TTL', KEYS[1])
+if ttl < 0 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+    ttl = tonumber(ARGV[1])
+end
+return {attempts, ttl}
+"""
 
 class RedisService:
 
     def __init__(self):
         self.client = None
+        self._local_limits = OrderedDict()
+        self._rate_lock = Lock()
         self._connect()
 
     # Подключается к Redis
@@ -29,7 +44,8 @@ class RedisService:
             logger.info(f" Redis успешно подключен на {config.REDIS_HOST}:{config.REDIS_PORT}")
         except Exception as e:
             logger.warning(f"️ Ошибка подключения Redis {e}. Запуск без Redis.")
-            self.client = None
+            # The connection pool retries on the next request.
+            return
 
     # Проверяет доступность Redis
     def is_available(self) -> bool:
@@ -46,7 +62,7 @@ class RedisService:
         if not self.is_available():
             return False
         try:
-            key = f"blacklist:{token}"
+            key = f"blacklist:v2:{sha256(token.encode()).hexdigest()}"
             self.client.setex(key, expires_in, "1")
             logger.info("Token blacklisted")
             return True
@@ -59,8 +75,8 @@ class RedisService:
         if not self.is_available():
             return False
         try:
-            key = f"blacklist:{token}"
-            return self.client.exists(key) == 1
+            key = f"blacklist:v2:{sha256(token.encode()).hexdigest()}"
+            return self.client.exists(key, f"blacklist:{token}") > 0
         except Exception as e:
             logger.error(f"Error checking blacklist: {e}")
             return False
@@ -94,31 +110,28 @@ class RedisService:
 
     # Проверяет лимит запросов
     def check_rate_limit(self, key: str, limit: int = 5, period: int = 60) -> tuple:
-        if not self.is_available():
-            return True, limit, 0
-
-        try:
-            redis_key = f"rate_limit:{key}"
-            current = self.client.get(redis_key)
-
-            if current is None:
-                self.client.setex(redis_key, period, 1)
-                return True, limit - 1, period
-
-            attempts = int(current)
-            if attempts >= limit:
-                ttl = self.client.ttl(redis_key)
-                return False, 0, ttl
-
-            self.client.incr(redis_key)
-            return True, limit - (attempts + 1), self.client.ttl(redis_key)
-
-        except Exception as e:
-            logger.error(f"Error checking rate limit: {e}")
-            return True, limit, 0
+        if self.client:
+            try:
+                count, ttl = self.client.eval(RATE_WINDOW, 1, f"rate_limit:{key}", period)
+                return count <= limit, max(0, limit - count), ttl
+            except redis.RedisError:
+                logger.warning("Redis unavailable for rate limiting")
+        now = monotonic()
+        with self._rate_lock:
+            count, expiry = self._local_limits.get(key, (0, now))
+            if expiry <= now:
+                count, expiry = 0, now + period
+            count += 1
+            self._local_limits[key] = (count, expiry)
+            self._local_limits.move_to_end(key)
+            if len(self._local_limits) > 4096:
+                self._local_limits.popitem(last=False)
+        return count <= limit, max(0, limit - count), max(1, int(expiry - now))
 
     # Сбрасывает лимит запросов для ключа
     def reset_rate_limit(self, key: str) -> bool:
+        with self._rate_lock:
+            self._local_limits.pop(key, None)
         if not self.is_available():
             return False
         try:
@@ -182,8 +195,9 @@ class RedisService:
         if not self.is_available():
             return False
         try:
-            key = f"session:{user_id}:{token[:20]}"
-            self.client.setex(key, expires_in, token)
+            digest = sha256(token.encode()).hexdigest()
+            key = f"session:{user_id}:{digest}"
+            self.client.setex(key, expires_in, digest)
             return True
         except Exception as e:
             logger.error(f"Error storing user session: {e}")

@@ -1,12 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, Building2, CalendarRange, ChevronLeft, ChevronRight, MapPin, Trophy, Users } from 'lucide-react';
+import { ArrowLeft, Building2, CalendarRange, ChevronLeft, ChevronRight, MapPin, Star, Trophy, Users } from 'lucide-react';
 import { apiRequest, type Player, type Team } from '@/shared/api/client';
 import { TeamMark } from '@/shared/ui/TeamMark';
 import { PlayerCard } from '@/shared/ui/PlayerCard';
 import { LoadingSpinner } from '@/shared/ui/LoadingSpinner';
+import { useFavoriteTeams } from '@/shared/hooks/useFavoriteTeams';
+import { useT } from '@/shared/i18n';
+import { FormComparison } from '@/shared/ui/FormComparison';
 
 export const TeamPage = () => {
+  const t = useT();
+  const { favoriteTeams, toggleFavorite } = useFavoriteTeams();
   const { teamId } = useParams();
   const [team, setTeam] = useState<Team | null>(null);
   const [players, setPlayers] = useState<Player[]>([]);
@@ -169,6 +174,14 @@ export const TeamPage = () => {
             <div className="mt-2 text-xs text-[var(--text-3)]">PF − PA</div>
           </div>
         </div>
+
+        <button type="button" className="btn btn-secondary mt-6" aria-pressed={favoriteTeams.includes(team.id)}
+          onClick={() => toggleFavorite(team.id)}>
+          <Star className="h-4 w-4" />
+          {t(favoriteTeams.includes(team.id) ? 'favorites.remove' : 'favorites.add')}
+        </button>
+
+        <div className="mt-6"><FormComparison endpoint={`/teams/${team.id}/form`} /></div>
 
         {/* Identity */}
         <div className="mt-10 grid gap-5 lg:grid-cols-3">

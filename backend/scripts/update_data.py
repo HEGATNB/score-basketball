@@ -1,18 +1,16 @@
 import psycopg2
-from psycopg2.extras import RealDictCursor
+from psycopg2.extras import RealDictCursor, execute_values
+from contextlib import closing
 from datetime import datetime, timedelta
 import time
 import sys
-import io
-import requests
 import os
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 from config import config
-
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
-sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
+from services.espn_provider import ESPN_SCOREBOARD, ESPN_SUMMARY, ESPNFeedError, fetch_json
+from services.espn_boxscore import parse_boxscore
 
 DB_NAME = config.DB_NAME
 DB_USER = config.DB_USER
@@ -202,52 +200,42 @@ def is_special_game(away_name, home_name):
 def fetch_espn_games(date):
     """Получение списка игр с ESPN API"""
     date_str = date.strftime("%Y%m%d")
-    url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
     params = {"dates": date_str, "limit": 100}
-
-    try:
-        response = requests.get(url, params=params, timeout=15)
-        if response.status_code != 200:
-            print(f"ESPN API error: {response.status_code}")
-            return []
-        data = response.json()
-        events = data.get('events', [])
-        print(f"Fetched {len(events)} events from ESPN for {date}")
-        return events
-    except Exception as e:
-        print(f"Error fetching ESPN: {e}")
-        return []
+    data = fetch_json(ESPN_SCOREBOARD, params=params, timeout=15, collection="events", attempts=3)
+    print(f"Fetched {len(data['events'])} events from ESPN for {date}")
+    return data["events"]
 
 
 def fetch_detailed_stats(game_id):
     """Получение детальной статистики игры"""
-    url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary"
     params = {"event": game_id}
 
     try:
-        response = requests.get(url, params=params, timeout=10)
-        if response.status_code != 200:
-            return None
-
-        data = response.json()
-        boxscore = data.get('boxscore', {})
-        teams = boxscore.get('teams', [])
-
-        result = {'home': {}, 'away': {}}
-        for team in teams:
-            team_stats = team.get('statistics', [])
-            is_home = team.get('homeAway') == 'home'
-            target = result['home'] if is_home else result['away']
-            for stat in team_stats:
-                for key, value in stat.items():
-                    if isinstance(value, (int, float)) and key != 'label':
-                        target[key] = value
-        return result
-    except Exception as e:
+        data = fetch_json(ESPN_SUMMARY, params=params, timeout=10)
+        return parse_boxscore(data.get("boxscore") or {})
+    except ESPNFeedError:
         return None
 
 
-def parse_espn_game(event, team_id_map):
+def is_completed_game(event, competition):
+    status = event.get("status") or competition.get("status") or {}
+    status_type = status.get("type") or {}
+    return status_type.get("state") == "post" and status_type.get("completed") is True
+
+
+def _store_player_stats(cursor, game_id, boxscore):
+    if not boxscore or not boxscore["players"]:
+        return
+    execute_values(cursor, """
+        INSERT INTO player_game_stats (game_id, provider_player_id, player_name, side, pts, reb, ast)
+        VALUES %s
+        ON CONFLICT (game_id, provider_player_id) DO UPDATE SET
+            player_name = EXCLUDED.player_name, side = EXCLUDED.side, pts = EXCLUDED.pts,
+            reb = EXCLUDED.reb, ast = EXCLUDED.ast, fetched_at = now()
+    """, [(game_id, *player) for player in boxscore["players"]])
+
+
+def parse_espn_game(event, team_id_map, boxscores):
     """Парсит данные с API и приводит их к структуре как в базе"""
     try:
         game_id = event['id']
@@ -297,11 +285,16 @@ def parse_espn_game(event, team_id_map):
             print(f"Team ID not found: {away_abbrev}={away_id}, {home_abbrev}={home_id}")
             return None
 
-        away_score = int(away_competitor.get('score', 0) or 0)
-        home_score = int(home_competitor.get('score', 0) or 0)
+        completed = is_completed_game(event, competitions)
+        away_score = int(away_competitor.get('score', 0) or 0) if completed else 0
+        home_score = int(home_competitor.get('score', 0) or 0) if completed else 0
+        if completed and (min(home_score, away_score) <= 0 or home_score == away_score):
+            return None
         home_win = home_score > away_score
 
-        detailed_stats = fetch_detailed_stats(game_id)
+        if completed and game_id not in boxscores:
+            boxscores[game_id] = fetch_detailed_stats(game_id)
+        detailed_stats = boxscores.get(game_id)
         home_stats = detailed_stats.get('home', {}) if detailed_stats else {}
         away_stats = detailed_stats.get('away', {}) if detailed_stats else {}
 
@@ -376,7 +369,7 @@ def parse_espn_game(event, team_id_map):
         return None
 
 
-def insert_game(conn, game):
+def insert_game(conn, game, boxscore):
     """Идемпотентная вставка матча.
 
     Использует UNIQUE(game_id) + ON CONFLICT DO NOTHING вместо SELECT-перед-INSERT,
@@ -392,28 +385,27 @@ def insert_game(conn, game):
     try:
         cursor.execute(query, list(game.values()))
         inserted = cursor.rowcount > 0
+        _store_player_stats(cursor, game["game_id"], boxscore)
         conn.commit()
         return inserted
     except Exception as e:
         print(f" Error inserting game: {e}")
         conn.rollback()
-        return False
+        raise
     finally:
         cursor.close()
 
 # Обновляет результаты существующих матчей за последние дни
-def update_existing_games(conn, days_back=2):
+def update_existing_games(conn, events_by_date, boxscores, updated_espn_ids):
     print(f"\n{'=' * 60}")
     print(" UPDATING EXISTING GAMES")
-    print(f"Checking games from last {days_back} days")
+    print(f"Checking games from last {len(events_by_date)} days")
     print(f"{'=' * 60}")
 
     cursor = conn.cursor()
-    today = datetime.now().date()
     updated_count = 0
 
-    for i in range(days_back):
-        date = today - timedelta(days=i)
+    for date, events in events_by_date.items():
         print(f"\n Checking games for {date}")
 
         cursor.execute("""
@@ -432,15 +424,15 @@ def update_existing_games(conn, days_back=2):
 
         print(f"Found {len(pending_games)} pending games")
 
-        events = fetch_espn_games(date)
         if not events:
-            print(f"Could not fetch ESPN data")
             continue
 
         espn_games = {}
         for event in events:
             try:
                 competitions = event.get('competitions', [{}])[0]
+                if not is_completed_game(event, competitions):
+                    continue
                 competitors = competitions.get('competitors', [])
                 if len(competitors) >= 2:
                     home_name = ''
@@ -471,9 +463,10 @@ def update_existing_games(conn, days_back=2):
             if not espn_game:
                 continue
 
-            detailed_stats = fetch_detailed_stats(espn_game.get('id'))
-            if not detailed_stats:
-                continue
+            espn_id = espn_game["id"]
+            if espn_id not in boxscores:
+                boxscores[espn_id] = fetch_detailed_stats(espn_id)
+            detailed_stats = boxscores[espn_id]
 
             competitions = espn_game.get('competitions', [{}])[0]
             competitors = competitions.get('competitors', [])
@@ -486,12 +479,12 @@ def update_existing_games(conn, days_back=2):
                 else:
                     away_score = int(comp.get('score', 0) or 0)
 
-            if home_score == 0 and away_score == 0:
+            if min(home_score, away_score) <= 0 or home_score == away_score:
                 continue
 
             home_win = home_score > away_score
-            home_stats = detailed_stats.get('home', {})
-            away_stats = detailed_stats.get('away', {})
+            home_stats = detailed_stats["home"] if detailed_stats else {}
+            away_stats = detailed_stats["away"] if detailed_stats else {}
 
             def safe_pct(made, att):
                 return round(made / att, 3) if att and att > 0 else 0
@@ -543,65 +536,25 @@ def update_existing_games(conn, days_back=2):
                 ))
 
                 if cursor.rowcount > 0:
+                    _store_player_stats(cursor, game_id, detailed_stats)
+                    updated_espn_ids.add(espn_id)
                     updated_count += 1
                     print(f" Updated: {home_name} {home_score} - {away_score} {away_name}")
-            except Exception as e:
-                print(f"Update error: {e}")
+            except Exception:
+                conn.rollback()
+                raise
 
         conn.commit()
 
+    cursor.close()
     print(f"\n UPDATE STATS: {updated_count} games updated")
     return updated_count
 
 # Обновляет данные для scheduled матчей и добавляет новые матчи"""
 def update_db_with_new_games(db_path=None, days_back=2):
-    conn = get_db_connection()
-    days_back = get_update_window_days(conn, minimum_days=days_back)
+    with closing(get_db_connection()) as conn:
+        updated_results, new_count, failed_count, skipped_count = _import_games(conn, days_back)
 
-    print(f"\n{'=' * 60}")
-    print(f"DATABASE UPDATE")
-    print(f"Last {days_back} days")
-    print(f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"{'=' * 60}")
-
-    print(f"Connected to database")
-
-    # Обновляем результаты существующих матчей
-    updated_results = update_existing_games(conn, days_back)
-
-    # Добавляем новые матчи
-    print(f"\n{'=' * 60}")
-    print("➕ ADDING NEW GAMES")
-    print(f"{'=' * 60}")
-
-    team_id_map = get_team_id_map(conn)
-    today = datetime.now().date()
-    new_count = 0
-    failed_count = 0
-    skipped_count = 0
-
-    for i in range(days_back):
-        date = today - timedelta(days=i)
-        print(f"\n Processing {date}")
-        events = fetch_espn_games(date)
-
-        for event in events:
-            game_record = parse_espn_game(event, team_id_map)
-            if game_record is None:
-                failed_count += 1
-            elif insert_game(conn, game_record):
-                new_count += 1
-                print(f" Added: {game_record['team_abbreviation_away']} @ {game_record['team_abbreviation_home']}")
-            else:
-                skipped_count += 1
-            time.sleep(0.3)
-
-        if i < days_back - 1:
-            time.sleep(1)
-
-    conn.close()
-
-    # Обновляем аналитические представления после успешного импорта.
     # Ошибки обновления представлений не делают импорт неудачным.
     views_refresh = {}
     try:
@@ -609,14 +562,6 @@ def update_db_with_new_games(db_path=None, days_back=2):
         views_refresh = refresh_analytics_views()
     except Exception as e:
         print(f"  Refresh analytics views skipped/failed: {e}")
-
-    print(f"\n{'=' * 60}")
-    print(f"FINAL STATISTICS:")
-    print(f"   • Updated results: {updated_results}")
-    print(f"   • New games added: {new_count}")
-    print(f"   • Failed to add: {failed_count}")
-    print(f"   • Skipped (already exist): {skipped_count}")
-    print(f"{'=' * 60}")
 
     return {
         "updated_results": updated_results,
@@ -627,5 +572,68 @@ def update_db_with_new_games(db_path=None, days_back=2):
     }
 
 
+def _import_games(conn, days_back):
+    days_back = get_update_window_days(conn, minimum_days=days_back)
+    print(f"\n{'=' * 60}")
+    print(f"DATABASE UPDATE")
+    print(f"Last {days_back} days")
+    print(f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"{'=' * 60}")
+
+    print(f"Connected to database")
+
+    # Обе фазы получают один снимок ленты. Сбой источника отличается от дня без игр.
+    today = datetime.now().date()
+    events_by_date = {}
+    for offset in range(days_back):
+        date = today - timedelta(days=offset)
+        events_by_date[date] = fetch_espn_games(date)
+        if offset < days_back - 1:
+            time.sleep(1)
+
+    boxscores = {}
+    updated_espn_ids = set()
+    updated_results = update_existing_games(conn, events_by_date, boxscores, updated_espn_ids)
+
+    # Добавляем новые матчи
+    print(f"\n{'=' * 60}")
+    print("➕ ADDING NEW GAMES")
+    print(f"{'=' * 60}")
+
+    team_id_map = get_team_id_map(conn)
+    new_count = 0
+    failed_count = 0
+    skipped_count = 0
+
+    for date, events in events_by_date.items():
+        print(f"\n Processing {date}")
+
+        for event in events:
+            event_id = event.get("id") if isinstance(event, dict) else None
+            if event_id in updated_espn_ids:
+                skipped_count += 1
+                continue
+            game_record = parse_espn_game(event, team_id_map, boxscores)
+            if game_record is None:
+                failed_count += 1
+            elif insert_game(conn, game_record, boxscores.get(event_id)):
+                new_count += 1
+                print(f" Added: {game_record['team_abbreviation_away']} @ {game_record['team_abbreviation_home']}")
+            else:
+                skipped_count += 1
+            time.sleep(0.3)
+
+    print(f"\n{'=' * 60}")
+    print(f"FINAL STATISTICS:")
+    print(f"   • Updated results: {updated_results}")
+    print(f"   • New games added: {new_count}")
+    print(f"   • Failed to add: {failed_count}")
+    print(f"   • Skipped (already exist): {skipped_count}")
+    print(f"{'=' * 60}")
+
+    return updated_results, new_count, failed_count, skipped_count
+
+
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     update_db_with_new_games(days_back=2)

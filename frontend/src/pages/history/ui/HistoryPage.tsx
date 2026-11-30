@@ -6,6 +6,7 @@ import {
   CalendarRange,
   Cpu,
   Crown,
+  Download,
   Flame,
   Lock,
   LogOut,
@@ -15,7 +16,7 @@ import {
   TrendingUp,
   Trophy,
 } from 'lucide-react';
-import { apiRequest, type Prediction } from '@/shared/api/client';
+import { apiRequest, downloadApiFile, type Prediction } from '@/shared/api/client';
 import { useAuth } from '@/app/providers/AuthProvider';
 import { TeamMark } from '@/shared/ui/TeamMark';
 import { LoadingSpinner } from '@/shared/ui/LoadingSpinner';
@@ -31,6 +32,13 @@ interface UserStats {
   totalPredictions: number;
   completedPredictions: number;
   correctPredictions: number;
+  unresolvedPredictions?: number;
+  probabilityMetrics?: {
+    sampleSize: number;
+    minimumSample: number;
+    brierScore: number | null;
+    logLoss: number | null;
+  };
   accuracy: number;
   currentStreak: number;
   bestStreak: number;
@@ -51,6 +59,9 @@ export const HistoryPage = () => {
   const [stats, setStats] = useState<UserStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
+  const [exportError, setExportError] = useState(false);
 
   useEffect(() => {
     if (!user) {
@@ -60,16 +71,28 @@ export const HistoryPage = () => {
 
     const load = async () => {
       const [preds, st] = await Promise.all([
-        apiRequest<Prediction[]>('/predictions/my', undefined, false).catch(() => []),
+        apiRequest<Prediction[]>('/predictions/my', undefined, false).catch(() => null),
         apiRequest<UserStats>('/predictions/my/stats', undefined, false).catch(() => null),
       ]);
-      setPredictions(preds);
+      setPredictions(preds ?? []);
+      setHistoryError(preds === null);
       setStats(st);
       setLoading(false);
     };
     load();
   }, [user]);
 
+  const exportHistory = async () => {
+    setExporting(true);
+    setExportError(false);
+    try {
+      await downloadApiFile('/predictions/my/export.csv', 'score-predictions.csv');
+    } catch {
+      setExportError(true);
+    } finally {
+      setExporting(false);
+    }
+  };
   if (!user) {
     return (
       <section className="flex min-h-[80vh] items-center justify-center">
@@ -504,12 +527,25 @@ export const HistoryPage = () => {
                 ТВОИ <em>ПРОГНОЗЫ</em>
               </h2>
             </div>
-            <p className="lead">
-              Каждый прогноз сохранён. Кликни — увидишь полную разрядку модели и причины.
-            </p>
+            <button className="btn btn-secondary" onClick={exportHistory} disabled={exporting}>
+              <Download className="h-4 w-4" /> Скачать историю CSV
+            </button>
           </div>
 
-          {predictions.length === 0 ? (
+          {exportError && <p role="alert" className="mb-4 text-sm text-[var(--danger)]">Не удалось скачать историю.</p>}
+          {stats?.probabilityMetrics && (
+            <div className="card mb-5 p-5 text-sm">
+              <p>Оценено прогнозов: {stats.probabilityMetrics.sampleSize}. Без подтверждённого результата: {stats.unresolvedPredictions ?? 0}.</p>
+              <p className="mt-2 text-[var(--text-2)]">
+                {stats.probabilityMetrics.brierScore === null
+                  ? `Для Brier score и log loss нужно минимум ${stats.probabilityMetrics.minimumSample} прогнозов с итогом.`
+                  : `Brier score: ${stats.probabilityMetrics.brierScore} · Log loss: ${stats.probabilityMetrics.logLoss}`}
+              </p>
+            </div>
+          )}
+          {historyError ? (
+            <p className="card p-6" role="alert">История прогнозов временно недоступна.</p>
+          ) : predictions.length === 0 ? (
             <div className="empty-state">
               <div className="empty-state-illu" aria-hidden>
                 <div className="empty-state-orbit empty-state-orbit-1" />
@@ -532,8 +568,7 @@ export const HistoryPage = () => {
                   ЭТО ТВОЯ <em>ТРЕКИНГ-ПАНЕЛЬ</em>
                 </h3>
                 <p className="empty-state-lead">
-                  Каждый прогноз сохранён, оценён и попадает в недельный рейтинг.
-                  После первого прогноза тут появятся: точность, лучшие серии, разрядка по категориям.
+                  Сохранённые прогнозы появятся здесь. Оценки обновятся после завершения выбранного матча.
                 </p>
                 <div className="empty-state-actions">
                   <Link to="/prediction/new" className="btn btn-primary">

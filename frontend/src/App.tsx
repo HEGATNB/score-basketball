@@ -24,12 +24,7 @@ const NotFoundPage = lazy(() => import('./pages/not-found/ui/NotFoundPage'));
 
 function App() {
   return (
-    <BrowserRouter
-      future={{
-        v7_startTransition: true,
-        v7_relativeSplatPath: true,
-      }}
-    >
+    <BrowserRouter>
       <I18nProvider>
       <AuthProvider>
         <Suspense fallback={<LoadingSpinner fullScreen />}>

@@ -12,7 +12,7 @@ import {
   Target,
   Trophy,
 } from 'lucide-react';
-import { apiRequest, type Match, type Player, type Team } from '@/shared/api/client';
+import { apiRequest, type Match, type Player, type PredictionPreview, type Team } from '@/shared/api/client';
 import { useAuth } from '@/app/providers/AuthProvider';
 import { useT } from '@/shared/i18n';
 import { LoadingSpinner } from '@/shared/ui/LoadingSpinner';
@@ -66,95 +66,7 @@ function clampProgress(value: number) {
 }
 
 function buildChallengeCards(userStats: any, backendChallenges: any[] = []): ChallengeCardData[] {
-  const completed = Number(userStats?.completedPredictions ?? 0);
-  const accuracy = Number(userStats?.accuracy ?? 0);
-  const streak = Number(userStats?.currentStreak ?? 0);
-  const underdogCorrect = Number(userStats?.categories?.underdog?.correct ?? 0);
-  const rank = Number(userStats?.rank ?? 0);
-
-  if (!userStats && backendChallenges.length > 0) {
-    return backendChallenges.slice(0, 4).map((challenge) => {
-      const id = String(challenge.id || '');
-      const isAccuracy = id.includes('accuracy');
-      const isUnderdog = id.includes('underdog');
-      const isTop = id.includes('top');
-      return {
-        id: id || String(challenge.title),
-        icon: isAccuracy ? 'accuracy' : isUnderdog ? 'underdog' : isTop ? 'champion' : 'streak',
-        title: isAccuracy
-          ? 'ТОЧНОСТЬ НЕДЕЛИ'
-          : isUnderdog
-            ? 'СЛОЖНЫЙ МАТЧАП'
-            : isTop
-              ? 'НЕДЕЛЬНЫЙ ТОП'
-              : 'СЕРИЯ РЕШЕНИЙ',
-        desc: isAccuracy
-          ? 'Порог 70% по закрытым матчам'
-          : isUnderdog
-            ? '3 верных выбора против фаворита'
-            : isTop
-              ? 'Топ-10 по качеству прогнозов'
-              : '5 точных прогнозов без просадки',
-        progress: clampProgress(Number(challenge.progress ?? 0)),
-        value: String(challenge.value || '0 / 0').replace('РАЗБЛОКИРОВАНО', 'ОТКРЫТО'),
-        reward: String(challenge.reward || '').replace('XP', 'pts'),
-        color: challenge.color || '#d26a34',
-        locked: Boolean(challenge.locked),
-      };
-    });
-  }
-
-  const accuracyReady = completed >= 5;
-  const accuracyProgress = accuracyReady ? (accuracy / 70) * 100 : (completed / 5) * 100;
-  const topProgress = rank > 0 ? (rank <= 10 ? 100 : Math.max(0, ((50 - rank) / 40) * 100)) : 0;
-
-  return [
-    {
-      id: 'streak_5',
-      icon: 'streak',
-      title: 'СЕРИЯ РЕШЕНИЙ',
-      desc: '5 точных прогнозов без просадки',
-      progress: clampProgress((streak / 5) * 100),
-      value: `${streak} / 5`,
-      reward: '+250 pts',
-      color: '#d26a34',
-    },
-    {
-      id: 'accuracy_70',
-      icon: 'accuracy',
-      title: 'ТОЧНОСТЬ НЕДЕЛИ',
-      desc: accuracyReady ? 'Порог 70% по закрытым матчам' : 'Нужно минимум 5 завершённых прогнозов',
-      progress: clampProgress(accuracyProgress),
-      value: accuracyReady ? `${Math.round(accuracy)}% / 70%` : `${completed} / 5 прогнозов`,
-      reward: '+500 pts',
-      color: '#d99a4f',
-      locked: !accuracyReady,
-    },
-    {
-      id: 'underdog_3',
-      icon: 'underdog',
-      title: 'СЛОЖНЫЙ МАТЧАП',
-      desc: '3 верных выбора против фаворита',
-      progress: clampProgress((underdogCorrect / 3) * 100),
-      value: `${underdogCorrect} / 3`,
-      reward: '+700 pts',
-      color: '#36d399',
-    },
-    {
-      id: 'top_10',
-      icon: 'champion',
-      title: 'НЕДЕЛЬНЫЙ ТОП',
-      desc: 'Топ-10 по качеству прогнозов',
-      progress: clampProgress(topProgress),
-      value: rank > 0 ? `#${rank}${rank <= 10 ? ' · ОТКРЫТО' : ''}` : 'Сделай первый прогноз',
-      reward: '+1000 pts',
-      color: '#e3b341',
-      locked: rank <= 0,
-    },
-  ];
-}
-
-function buildChallengeCardsClean(userStats: any, backendChallenges: any[] = []): ChallengeCardData[] {
+  if (!userStats && backendChallenges.length === 0) return [];
   const completed = Number(userStats?.completedPredictions ?? 0);
   const accuracy = Number(userStats?.accuracy ?? 0);
   const streak = Number(userStats?.currentStreak ?? 0);
@@ -288,8 +200,7 @@ export const HomePage = () => {
   const [myChallenges, setMyChallenges] = useState<any[]>([]);
   const [activeNews, setActiveNews] = useState<LiveNewsItem | null>(null);
   const [activePlayer, setActivePlayer] = useState<Player | null>(null);
-  /** Real AI probabilities keyed by matchId — pre-fetched from /predict/preview */
-  const [aiByMatch, setAiByMatch] = useState<Record<number, { a: number; b: number }>>({});
+  const [previews, setPreviews] = useState<Record<number, PredictionPreview>>({});
 
   const playersRailRef = useRef<HTMLDivElement>(null);
 
@@ -328,9 +239,6 @@ export const HomePage = () => {
     liveApi.news(6).then(setNews).catch(() => setNews([]));
   }, []);
 
-  // Real AI probability preview for the matches we render on the home page.
-  // Hits /predict/preview (anonymous, doesn't persist) so cards show actual
-  // model output instead of the records-only heuristic baked into MatchCard.
   useEffect(() => {
     if (matches.length === 0) return;
     const targets = matches
@@ -342,19 +250,19 @@ export const HomePage = () => {
 
     Promise.all(
       targets.map((m) =>
-        apiRequest<{ probabilityTeam1: number; probabilityTeam2: number }>(
+        apiRequest<PredictionPreview>(
           `/predict/preview?team1=${m.homeTeam.id}&team2=${m.awayTeam.id}`,
           undefined,
           false,
         )
-          .then((p) => [m.id, { a: Math.round(p.probabilityTeam1), b: Math.round(p.probabilityTeam2) }] as const)
+          .then((p) => [m.id, p] as const)
           .catch(() => null),
       ),
     ).then((results) => {
       if (cancelled) return;
-      const map: Record<number, { a: number; b: number }> = {};
+      const map: Record<number, PredictionPreview> = {};
       for (const r of results) if (r) map[r[0]] = r[1];
-      if (Object.keys(map).length > 0) setAiByMatch(map);
+      setPreviews(map);
     });
 
     return () => {
@@ -381,7 +289,7 @@ export const HomePage = () => {
   const finished = useMemo(() => matches.filter((m) => m.status === 'finished').slice(0, 6), [matches]);
   const featured = useMemo(() => upcoming[0] || matches[0], [upcoming, matches]);
   const topTeams = useMemo(() => teams.slice(0, 8), [teams]);
-  const challengeCards = useMemo(() => buildChallengeCardsClean(myStats, myChallenges), [myStats, myChallenges]);
+  const challengeCards = useMemo(() => buildChallengeCards(myStats, myChallenges), [myStats, myChallenges]);
 
   if (loading) {
     return (
@@ -551,7 +459,7 @@ export const HomePage = () => {
               <div className="eb-ledger">
                 <div className="eb-ledger-row">
                   <span className="lbl">{t('home.eb.ledgerArchive')}</span>
-                  <span className="val tab-num">{(stats?.totalTrainingGames || matches.length || 0).toLocaleString('ru')}</span>
+                  <span className="val tab-num">{stats?.totalTrainingGames?.toLocaleString('ru') ?? '—'}</span>
                 </div>
                 <div className="eb-ledger-row">
                   <span className="lbl">{t('home.eb.ledgerAccuracy')}</span>
@@ -563,7 +471,7 @@ export const HomePage = () => {
                 </div>
                 <div className="eb-ledger-row">
                   <span className="lbl">{t('home.eb.ledgerVersion')}</span>
-                  <span className="val mono">{stats?.modelVersion || 'v1.0'}</span>
+                  <span className="val mono">{stats?.modelVersion || '—'}</span>
                 </div>
               </div>
             </div>
@@ -643,8 +551,7 @@ export const HomePage = () => {
             <MatchCard
               match={featured}
               variant="featured"
-              aiHome={aiByMatch[featured.id]?.a}
-              aiAway={aiByMatch[featured.id]?.b}
+              prediction={previews[featured.id]}
             />
           </div>
         </section>
@@ -679,8 +586,7 @@ export const HomePage = () => {
                 <MatchCard
                   key={m.id}
                   match={m}
-                  aiHome={aiByMatch[m.id]?.a}
-                  aiAway={aiByMatch[m.id]?.b}
+                  prediction={previews[m.id]}
                 />
               ))}
             </div>

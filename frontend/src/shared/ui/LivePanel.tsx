@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
-import { liveApi, type LiveEvent } from '@/shared/api/live';
+import type { LiveEvent } from '@/shared/api/live';
+import { useLiveScoreboard } from '@/shared/hooks/useLiveScoreboard';
+import { LiveFreshness } from './LiveFreshness';
 import { TeamLogo } from './TeamLogo';
 
 interface LivePanelProps {
@@ -74,53 +75,20 @@ function TeamMiniAway({ team, score, winning }: { team: LiveEvent['away']; score
 }
 
 export const LivePanel = ({ refreshMs = REFRESH_MS_DEFAULT, maxRows = 4, className = '' }: LivePanelProps) => {
-  const [scoreboard, setScoreboard] = useState<{
-    live: LiveEvent[];
-    upcoming: LiveEvent[];
-    finished: LiveEvent[];
-  } | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const lastFetchedRef = useRef<number>(0);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    const load = async () => {
-      try {
-        const data = await liveApi.scoreboard();
-        if (cancelled) return;
-        setScoreboard({
-          live: data.live || [],
-          upcoming: data.upcoming || [],
-          finished: data.finished || [],
-        });
-        lastFetchedRef.current = Date.now();
-        setError(null);
-      } catch (e: any) {
-        if (cancelled) return;
-        setError(e?.message || 'Не удалось загрузить live данные');
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-
-    load();
-    // Pick interval — fastest when there are live games, slower otherwise.
-    const interval = setInterval(load, refreshMs);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
-  }, [refreshMs]);
+  const { scoreboard, loading, freshness } = useLiveScoreboard(refreshMs);
 
   // Prefer live games; fill from upcoming if there are no live ones.
   const live = scoreboard?.live || [];
   const upcoming = scoreboard?.upcoming || [];
-  const rows = (live.length > 0 ? live : upcoming).slice(0, maxRows);
+  const finished = scoreboard?.finished || [];
+  const rows = (live.length > 0 ? live : upcoming.length > 0 ? upcoming : finished).slice(0, maxRows);
+  const hasLive = live.length > 0 && freshness === 'fresh';
 
-  const heading =
-    live.length > 0 ? 'Live сейчас' : upcoming.length > 0 ? 'Сегодня в эфире' : 'Расписание';
+  let heading = 'Расписание';
+  if (hasLive) heading = 'Live сейчас';
+  else if (live.length > 0) heading = 'Последний счёт';
+  else if (upcoming.length > 0) heading = 'Сегодня в эфире';
+  else if (finished.length > 0) heading = 'Завершённые матчи';
 
   return (
     <aside className={`panel ${className}`}>
@@ -129,7 +97,7 @@ export const LivePanel = ({ refreshMs = REFRESH_MS_DEFAULT, maxRows = 4, classNa
         style={{ letterSpacing: '0.12em' }}
       >
         <span className="min-w-0">{heading}</span>
-        {live.length > 0 ? (
+        {hasLive ? (
           <span className="inline-flex shrink-0 items-center gap-1.5 text-[var(--danger)]">
             <span className="pulse-dot" />
             LIVE · {live.length}
@@ -141,10 +109,8 @@ export const LivePanel = ({ refreshMs = REFRESH_MS_DEFAULT, maxRows = 4, classNa
 
       {loading ? (
         <div className="py-8 text-center text-sm text-[var(--text-3)]">Загружаем…</div>
-      ) : error ? (
-        <div className="py-4 text-center text-xs text-[var(--text-3)]">{error}</div>
       ) : rows.length === 0 ? (
-        <p className="py-8 text-center text-sm text-[var(--text-3)]">Сегодня матчей нет.</p>
+        freshness === 'fresh' && <p className="py-8 text-center text-sm text-[var(--text-3)]">Сегодня матчей нет.</p>
       ) : (
         rows.map((e) => {
           const homeScore = e.home.score;
@@ -180,7 +146,7 @@ export const LivePanel = ({ refreshMs = REFRESH_MS_DEFAULT, maxRows = 4, classNa
                 >
                   {midLine}
                 </span>
-                {e.state === 'in' && (
+                {e.state === 'in' && hasLive && (
                   <span className="font-mono text-[9px] uppercase" style={{ color: 'var(--danger)' }}>
                     ● LIVE
                   </span>
@@ -200,14 +166,11 @@ export const LivePanel = ({ refreshMs = REFRESH_MS_DEFAULT, maxRows = 4, classNa
         })
       )}
 
-      <div className="mt-4 border-t border-[var(--line)] pt-4 text-center">
-        <span
-          className="font-mono text-[10px] uppercase text-[var(--text-3)]"
-          style={{ letterSpacing: '0.18em' }}
-        >
-          Обновление каждые 30 сек · ESPN
-        </span>
-      </div>
+      {!loading && (
+        <div className="mt-4 border-t border-[var(--line)] pt-4">
+          <LiveFreshness data={scoreboard} status={freshness} />
+        </div>
+      )}
     </aside>
   );
 };

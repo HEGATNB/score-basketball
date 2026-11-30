@@ -5,41 +5,59 @@ from __future__ import annotations
 
 import time
 import logging
+from collections import OrderedDict
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+from services.espn_provider import (
+    ESPN_ARTICLE, ESPN_NEWS, ESPN_SCOREBOARD, ESPN_SUMMARY, ESPNFeedError, fetch_json,
+)
+
 logger = logging.getLogger(__name__)
 
-ESPN_SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
-ESPN_SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary"
-ESPN_NEWS = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/news"
-ESPN_ARTICLE = "https://content.core.api.espn.com/v1/sports/news/{id}"
-
-# url -> (время получения, данные)
 _cache: Dict[str, Tuple[float, Any]] = {}
+_feed_cache: OrderedDict[tuple, tuple[float, Dict[str, Any]]] = OrderedDict()
+_feed_cache_lock = Lock()
+MAX_FEED_CACHE_ENTRIES = 256
+MAX_STALE_SECONDS = 15 * 60
 
 
-def _fetch_with_cache(url: str, params: Optional[Dict[str, Any]] = None, ttl: int = 30) -> Optional[Dict[str, Any]]:
-    """Получает JSON от ESPN с небольшим кешем; при сбое возвращает None."""
-    key = url + "?" + "&".join(f"{k}={v}" for k, v in sorted((params or {}).items()))
-    now = time.time()
-    cached = _cache.get(key)
-    if cached and now - cached[0] < ttl:
-        return cached[1]
-
+def _fetch_snapshot(url, params=None, ttl=30, collection=None):
+    key = (url, tuple(sorted((params or {}).items())))
+    with _feed_cache_lock:
+        cached = _feed_cache.get(key)
+        if cached and time.time() - cached[0] < ttl:
+            _feed_cache.move_to_end(key)
+            return cached
     try:
-        resp = requests.get(url, params=params, timeout=6, headers={"User-Agent": "SCORE/1.0"})
-        if resp.status_code != 200:
-            logger.warning(f"ESPN {resp.status_code} for {url}")
-            # При наличии возвращаем устаревшие данные из кеша — это лучше, чем ничего
-            return cached[1] if cached else None
-        data = resp.json()
-        _cache[key] = (now, data)
-        return data
-    except Exception as e:
-        logger.warning(f"ESPN fetch failed for {url}: {e}")
-        return cached[1] if cached else None
+        data = fetch_json(url, params=params, collection=collection)
+    except ESPNFeedError as exc:
+        logger.warning("ESPN fetch failed: %s", exc)
+        with _feed_cache_lock:
+            cached = _feed_cache.get(key)
+        if cached and time.time() - cached[0] <= ttl + MAX_STALE_SECONDS:
+            return cached
+        return None, None
+
+    with _feed_cache_lock:
+        snapshot = (time.time(), data)
+        _feed_cache[key] = snapshot
+        _feed_cache.move_to_end(key)
+        if len(_feed_cache) > MAX_FEED_CACHE_ENTRIES:
+            _feed_cache.popitem(last=False)
+    return snapshot
+
+
+def _freshness(fetched_at, ttl):
+    if fetched_at is None:
+        status = "unavailable"
+    elif time.time() - fetched_at >= ttl:
+        status = "stale"
+    else:
+        status = "fresh"
+    return {"source": "ESPN", "fetchedAt": fetched_at, "freshness": status, "ttlSeconds": ttl}
 
 
 def _team_short_name(team_obj: Dict[str, Any]) -> Dict[str, Any]:
@@ -114,9 +132,11 @@ def _parse_event(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 def get_scoreboard(date: Optional[str] = None) -> Dict[str, Any]:
     """Возвращает счёт за сегодня (или дату YYYYMMDD) с группировкой матчей по статусу."""
     params = {"dates": date} if date else None
-    data = _fetch_with_cache(ESPN_SCOREBOARD, params=params, ttl=30)
-    if not data:
-        return {"events": [], "live": [], "upcoming": [], "finished": [], "fetchedAt": None, "error": "ESPN unavailable"}
+    ttl = 30
+    fetched_at, data = _fetch_snapshot(ESPN_SCOREBOARD, params, ttl, collection="events")
+    freshness = _freshness(fetched_at, ttl)
+    if data is None:
+        return {"events": [], "live": [], "upcoming": [], "finished": [], **freshness, "error": "ESPN unavailable"}
 
     events = []
     for e in data.get("events", []):
@@ -133,7 +153,7 @@ def get_scoreboard(date: Optional[str] = None) -> Dict[str, Any]:
         "live": live,
         "upcoming": upcoming,
         "finished": finished,
-        "fetchedAt": time.time(),
+        **freshness,
         "season": (data.get("season") or {}).get("year"),
         "week": (data.get("week") or {}).get("number"),
     }
@@ -183,13 +203,16 @@ def _parse_video(video: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def get_match_details(espn_event_id: str) -> Optional[Dict[str, Any]]:
     """Подробная статистика и лидеры матча по идентификатору события ESPN."""
-    data = _fetch_with_cache(ESPN_SUMMARY, params={"event": espn_event_id}, ttl=60)
+    ttl = 60
+    fetched_at, data = _fetch_snapshot(ESPN_SUMMARY, {"event": espn_event_id}, ttl)
     if not data:
         return None
 
     header = data.get("header") or {}
     comp = ((header.get("competitions") or [{}])[0]) or {}
     comps = comp.get("competitors", []) or []
+    if not comps:
+        return None
 
     teams_summary: List[Dict[str, Any]] = []
     for c in comps:
@@ -239,7 +262,9 @@ def get_match_details(espn_event_id: str) -> Optional[Dict[str, Any]]:
 
     return {
         "id": espn_event_id,
-        "date": header.get("competitions", [{}])[0].get("date"),
+        "date": comp.get("date"),
+        "season": (header.get("season") or {}).get("year"),
+        **_freshness(fetched_at, ttl),
         "venue": (comp.get("venue") or {}).get("fullName"),
         "broadcast": ", ".join(
             b.get("names", [""])[0] for b in (comp.get("broadcasts") or []) if b.get("names")
@@ -432,7 +457,7 @@ def _byline_text(byline: Any) -> Optional[str]:
 
 def get_top_news(limit: int = 16) -> List[Dict[str, Any]]:
     """Заголовки из новостной ленты ESPN."""
-    data = _fetch_with_cache(ESPN_NEWS, params={"limit": limit}, ttl=300)
+    _, data = _fetch_snapshot(ESPN_NEWS, {"limit": limit}, ttl=300, collection="articles")
     if not data:
         return []
 
@@ -467,7 +492,7 @@ def get_article(article_id: str) -> Optional[Dict[str, Any]]:
     if not article_id or not article_id.isdigit():
         return None
     url = ESPN_ARTICLE.format(id=article_id)
-    data = _fetch_with_cache(url, ttl=900)
+    _, data = _fetch_snapshot(url, ttl=900)
     if not data:
         return None
 

@@ -5,9 +5,15 @@ import logging
 
 from database import get_db
 from services.player_service import PlayerService
+from services.form_service import player_form
 import schemas
 
 router = APIRouter()
+
+
+@router.get("/{player_id}/form")
+def get_player_form(player_id: int, season: str | None = Query(None, max_length=24), db: Session = Depends(get_db)):
+    return player_form(db, player_id, season)
 logger = logging.getLogger(__name__)
 
 # Роуты для получения игроков

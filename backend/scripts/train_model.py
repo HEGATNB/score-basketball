@@ -14,6 +14,8 @@ import time
 import json
 from pathlib import Path
 from dotenv import load_dotenv
+from config import config
+from services.model_artifacts import model_version
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 env_path = BASE_DIR / 'env'
@@ -26,22 +28,12 @@ if env_path.exists():
 else:
     print("env файл не найден!")
 
-DB_NAME = os.getenv("DB_NAME")
-DB_USER = os.getenv("DB_USER")
-DB_PASSWORD = os.getenv("DB_PASSWORD")
-DB_HOST = os.getenv("DB_HOST", "localhost")
-DB_PORT = os.getenv("DB_PORT", "5432")
-
 # Директория для сохранения моделей
 
 MODEL_DIR = BASE_DIR / "models"
 os.makedirs(MODEL_DIR, exist_ok=True)
 
 # Проверка наличия всех необходимых параметров
-
-if not all([DB_NAME, DB_USER, DB_PASSWORD]):
-    print("\nОШИБКА: Не все параметры БД заданы!")
-    sys.exit(1)
 
 # Альтернативный путь для моделей из env
 
@@ -65,11 +57,7 @@ def get_db_connection():
     print(f"\nПопытка подключения к БД...")
     try:
         conn = psycopg2.connect(
-            dbname=DB_NAME,
-            user=DB_USER,
-            password=DB_PASSWORD,
-            host=DB_HOST,
-            port=DB_PORT,
+            config.DATABASE_URL,
             cursor_factory=RealDictCursor
         )
         print("Подключение успешно!")
@@ -110,13 +98,7 @@ def save_model_metrics_to_db(
         metadata: dict = None
 ):
     try:
-        conn = psycopg2.connect(
-            dbname=DB_NAME,
-            user=DB_USER,
-            password=DB_PASSWORD,
-            host=DB_HOST,
-            port=DB_PORT
-        )
+        conn = get_db_connection()
         cursor = conn.cursor()
 
         # Создаем таблицу, если её нет
@@ -236,7 +218,13 @@ def load_games():
     conn = get_db_connection()
 
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM game ORDER BY game_date")
+    cursor.execute("""
+        SELECT * FROM game
+        WHERE pts_home > 0 AND pts_away > 0 AND pts_home <> pts_away
+          AND wl_home IN ('W', 'L') AND wl_away IN ('W', 'L')
+          AND reb_home > 0 AND reb_away > 0 AND ast_home > 0 AND ast_away > 0
+        ORDER BY game_date, game_id
+    """)
 
     colnames = [desc[0] for desc in cursor.description]
     print(f"Колонки: {colnames[:10]}")
@@ -328,13 +316,13 @@ def preprocess_and_build_dataset(df):
         else:
             df[away_col] = 0
 
-    global_avg = compute_global_averages(df)
-
     features = []
     targets = []
     weights = []
     game_dates = []
     team_emas = {}
+    league_totals = dict.fromkeys(STATS, 0.0)
+    previous_games = 0
 
     last_date = df['game_date'].max()
 
@@ -349,10 +337,11 @@ def preprocess_and_build_dataset(df):
         away_id = str(row['team_id_away'])
         game_date = row['game_date']
 
+        initial = {stat: total / max(1, 2 * previous_games) for stat, total in league_totals.items()}
         if home_id not in team_emas:
-            team_emas[home_id] = global_avg.copy()
+            team_emas[home_id] = initial.copy()
         if away_id not in team_emas:
-            team_emas[away_id] = global_avg.copy()
+            team_emas[away_id] = initial.copy()
 
         home_ema = team_emas[home_id]
         away_ema = team_emas[away_id]
@@ -393,6 +382,9 @@ def preprocess_and_build_dataset(df):
         for stat in STATS:
             new_away_ema[stat] = ALPHA * actual_away[stat] + (1 - ALPHA) * away_ema[stat]
         team_emas[away_id] = new_away_ema
+        for stat in STATS:
+            league_totals[stat] += actual_home[stat] + actual_away[stat]
+        previous_games += 1
 
     X = np.array(features, dtype=np.float32)
     y = np.array(targets, dtype=np.float32)
@@ -584,7 +576,7 @@ def train_model():
         # Сохраняем метрики в базу данных
 
         save_model_metrics_to_db(
-            model_version="2.0.0",
+            model_version=model_version(model_path),
             training_games_count=len(X_train),
             accuracy=float(train_acc),
             loss=float(train_loss),

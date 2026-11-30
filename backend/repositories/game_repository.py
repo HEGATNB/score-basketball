@@ -33,11 +33,15 @@ class GameRepository(BaseRepository):
         params = {}
 
         if status_filter == "finished":
-            query += " AND g.pts_home IS NOT NULL AND g.pts_away IS NOT NULL"
+            query += " AND g.pts_home > 0 AND g.pts_away > 0 AND g.pts_home <> g.pts_away"
         elif status_filter == "scheduled":
-            query += " AND (g.pts_home IS NULL OR g.pts_away IS NULL)"
+            query += """
+                AND (g.pts_home IS NULL OR g.pts_away IS NULL)
+                AND CAST(NULLIF(CAST(g.game_date AS TEXT), '') AS timestamp) >= (now() AT TIME ZONE 'UTC')
+            """
 
-        query += " ORDER BY g.game_date DESC NULLS LAST LIMIT :limit OFFSET :skip"
+        direction = "ASC" if status_filter == "scheduled" else "DESC"
+        query += f" ORDER BY g.game_date {direction} NULLS LAST, g.game_id LIMIT :limit OFFSET :skip"
         params["limit"] = limit
         params["skip"] = skip
 
@@ -128,7 +132,8 @@ class GameRepository(BaseRepository):
                 game_date
             FROM game 
             WHERE (team_id_home = :team_id OR team_id_away = :team_id)
-            AND pts_home IS NOT NULL
+            AND pts_home > 0 AND pts_away > 0 AND pts_home <> pts_away
+            AND wl_home IN ('W', 'L') AND wl_away IN ('W', 'L')
             ORDER BY game_date DESC 
             LIMIT :limit
         """
@@ -152,7 +157,8 @@ class GameRepository(BaseRepository):
             FROM game 
             WHERE ((team_id_home = :team1 AND team_id_away = :team2) 
                OR (team_id_home = :team2 AND team_id_away = :team1))
-            AND pts_home IS NOT NULL
+            AND pts_home > 0 AND pts_away > 0 AND pts_home <> pts_away
+            AND wl_home IN ('W', 'L') AND wl_away IN ('W', 'L')
             ORDER BY game_date DESC 
             LIMIT :limit
         """

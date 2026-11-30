@@ -1,0 +1,16 @@
+{
+  "date": "2026-11-30",
+  "league": {"alias": "NBA"},
+  "games": [
+    {
+      "id": "example-game-1",
+      "reference": "00001",
+      "scheduled": "2026-11-30T20:00:00-05:00",
+      "status": "closed",
+      "home": {"id": "example-home", "alias": "BOS", "reference": "1610612738"},
+      "away": {"id": "example-away", "alias": "NYK", "reference": "1610612752"},
+      "home_points": 112,
+      "away_points": 110
+    }
+  ]
+}

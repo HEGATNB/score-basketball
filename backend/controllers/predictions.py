@@ -1,7 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, status, Request
 from sqlalchemy.orm import Session
 from typing import List
-from datetime import datetime
+from datetime import datetime, timezone
 from pydantic import BaseModel
 
 from database import get_db
@@ -10,6 +10,8 @@ from services.team_service import TeamService
 from services.audit_service import AuditService
 from services.user_stats_service import UserStatsService, evaluate_challenges
 from services.redis_service import redis_service
+from repositories.game_repository import GameRepository
+from services.csv_export import csv_attachment
 from middleware.auth import get_current_user, require_admin
 import schemas
 
@@ -60,11 +62,30 @@ async def predict(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Teams must be different"
             )
+        game_id = prediction_data.game_id
+        if game_id:
+            game = GameRepository(db).get_by_id(game_id)
+            if not game:
+                raise HTTPException(status_code=404, detail="Match was not found")
+            if (
+                str(game["team_id_home"]) != str(prediction_data.team1_id)
+                or str(game["team_id_away"]) != str(prediction_data.team2_id)
+            ):
+                raise HTTPException(status_code=422, detail="Teams must match the selected fixture")
+            try:
+                game_date = datetime.fromisoformat(str(game["game_date"]))
+            except ValueError:
+                raise HTTPException(status_code=409, detail="Match start time is unavailable") from None
+            if game_date.tzinfo is None:
+                game_date = game_date.replace(tzinfo=timezone.utc)
+            if game_date <= datetime.now(timezone.utc) or game["pts_home"] or game["pts_away"]:
+                raise HTTPException(status_code=409, detail="Match has already started")
         try:
             prediction = await ai_svc.predict_match(
                 prediction_data.team1_id,
                 prediction_data.team2_id,
-                user_data.user_id
+                user_data.user_id,
+                game_id=game_id,
             )
             print(f"Предсказание получено: ID={prediction['id']}")
             print(f"Вероятности: {prediction['probabilityTeam1']}% / {prediction['probabilityTeam2']}%")
@@ -74,7 +95,7 @@ async def predict(
             traceback.print_exc()
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Could not create prediction: {str(e)}"
+                detail="Could not create prediction"
             )
         # Логирование
         audit_svc.log(
@@ -102,7 +123,7 @@ async def predict(
         traceback.print_exc()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error: {str(e)}"
+            detail="Could not create prediction"
         )
 
 
@@ -220,8 +241,8 @@ async def evaluate_model(
 @router.get("/predictions/my", response_model=List[schemas.PredictionResponse])
 async def get_my_predictions(
         request: Request,
-        skip: int = 0,
-        limit: int = 50,
+        skip: int = Query(0, ge=0),
+        limit: int = Query(50, ge=1, le=100),
         db: Session = Depends(get_db)
 ):
     user_data = await get_current_user(request)
@@ -238,6 +259,19 @@ async def get_my_predictions(
         limit=limit
     )
     return predictions
+
+
+@router.get("/predictions/my/export.csv")
+async def export_my_predictions(request: Request, db: Session = Depends(get_db)):
+    user = await get_current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    rows = UserStatsService(db).get_prediction_history(user.user_id)
+    columns = (
+        "id", "created_at", "fixture_id", "game_date", "team1_abbrev", "team2_abbrev",
+        "probability_team1", "model_version", "actual_winner_id", "correct",
+    )
+    return csv_attachment("score-predictions.csv", columns, ([row[field] for field in columns] for row in rows))
 
 
 # Получение предсказание по id (существующего)

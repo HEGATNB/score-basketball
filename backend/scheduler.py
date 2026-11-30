@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from datetime import datetime, timezone
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -12,7 +13,8 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scripts.update_data import update_db_with_new_games
 from database import SessionLocal
 from services.audit_service import AuditService
-from services.model_metrics_service import ModelMetricsService
+from services.import_alerts import send_import_alert
+from services.operations_report import build_report
 import traceback
 
 # Настройка логирования
@@ -32,10 +34,20 @@ class DataUpdater:
     def __init__(self):
         self.scheduler = AsyncIOScheduler()
         self.last_update_status = None
+        self.last_successful_import = None
         self.last_retrain_status = None
+        self._import_lock = asyncio.Lock()
+        self._retrain_lock = asyncio.Lock()
+        self._last_alert_ids = {}
 
     # Ежедневное обновление данных
     async def update_data_daily(self):
+        if self._import_lock.locked():
+            return {"success": False, "status": "already_running"}
+        async with self._import_lock:
+            return await self._update_data()
+
+    async def _update_data(self):
         logger.info("=" * 60)
         logger.info("START DAILY DATA UPDATE")
         logger.info(f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -46,35 +58,37 @@ class DataUpdater:
             # Синхронный импорт ESPN выполняется в отдельном потоке, чтобы не блокировать event loop.
             loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(None, update_db_with_new_games, None, 2)
+            completed_at = datetime.now(timezone.utc).isoformat()
 
             logger.info(f"Updated results (scheduled -> finished): {result.get('updated_results', 0)}")
             logger.info(f"New games added: {result.get('new_games', 0)}")
 
             # Логирование обновления
             try:
-                db = SessionLocal()
-                audit = AuditService(db)
-                audit.log(
-                    user_id=1,
-                    action="DATA_UPDATE",
-                    entity="System",
-                    details={
-                        "updated_results": result.get('updated_results', 0),
-                        "new_games": result.get('new_games', 0),
-                        "update_type": "daily",
-                        "timestamp": datetime.now().isoformat()
-                    }
-                )
-                db.close()
+                with SessionLocal() as db:
+                    AuditService(db).log(
+                        user_id=None,
+                        action="DATA_UPDATE",
+                        entity="System",
+                        details={
+                            "updated_results": result.get("updated_results", 0),
+                            "new_games": result.get("new_games", 0),
+                            "failed": result.get("failed", 0),
+                            "update_type": "daily",
+                            "timestamp": completed_at,
+                        },
+                    )
             except Exception as e:
                 logger.error(f"Audit logging error: {e}")
 
             self.last_update_status = {
                 "success": True,
-                "timestamp": datetime.now().isoformat(),
+                "timestamp": completed_at,
                 "updated_results": result.get('updated_results', 0),
-                "new_games": result.get('new_games', 0)
+                "new_games": result.get('new_games', 0),
+                "failed": result.get("failed", 0),
             }
+            self.last_successful_import = completed_at
 
             logger.info(f"DAILY DATA UPDATE COMPLETED")
             logger.info(f"Updated results: {result.get('updated_results', 0)}")
@@ -89,178 +103,70 @@ class DataUpdater:
 
             self.last_update_status = {
                 "success": False,
-                "error": str(e),
-                "timestamp": datetime.now().isoformat()
+                "timestamp": datetime.now(timezone.utc).isoformat(),
             }
+            try:
+                with SessionLocal() as db:
+                    AuditService(db).log(
+                        user_id=None,
+                        action="DATA_UPDATE_FAILED",
+                        entity="System",
+                        details={"timestamp": self.last_update_status["timestamp"]},
+                    )
+            except Exception:
+                logger.exception("Could not record failed import")
 
-            return {
-                "success": False,
-                "error": str(e),
-                "timestamp": datetime.now().isoformat()
-            }
+            await self._notify("import_failed", self.last_update_status["timestamp"][:10])
+            return self.last_update_status
+
+    async def _notify(self, event, period, fields=None):
+        if not os.getenv("SCORE_ALERT_WEBHOOK_URL"):
+            return
+        alert_id = f"{event}:{period}"
+        if self._last_alert_ids.get(event) == alert_id:
+            return
+        data = fields if fields is not None else await asyncio.to_thread(self.get_status)
+        if await asyncio.to_thread(send_import_alert, event, alert_id, data):
+            self._last_alert_ids[event] = alert_id
+
+    async def check_stale_import(self):
+        if not os.getenv("SCORE_ALERT_WEBHOOK_URL"):
+            return
+        status = await asyncio.to_thread(self.get_status)
+        if status["import_state"] == "stale":
+            await self._notify("import_stale", status["last_successful_import"], status)
+
+    def get_operations_report(self):
+        status = self.get_status()
+        with SessionLocal() as db:
+            return build_report(db, status)
+
+    async def send_weekly_report(self):
+        if not os.getenv("SCORE_ALERT_WEBHOOK_URL"):
+            return
+        report = await asyncio.to_thread(self.get_operations_report)
+        week = datetime.now(timezone.utc).isocalendar()
+        await self._notify("weekly_report", f"{week.year}-W{week.week:02d}", report)
 
     async def retrain_model_weekly(self):
-        logger.info("=" * 60)
-        logger.info("START WEEKLY MODEL RETRAINING")
-        logger.info(f"Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-
-        try:
-            import time
-            start_time = time.time()
-            from scripts.train_model import train_model
-
-            db = SessionLocal()
+        if self._retrain_lock.locked():
+            return {"success": False, "status": "already_running"}
+        async with self._retrain_lock:
             try:
-                from sqlalchemy import text
-                games_count_before = db.execute(text("SELECT COUNT(*) FROM game WHERE wl_home IS NOT NULL")).scalar()
-                logger.info(f"Games in DB before training: {games_count_before}")
-            except Exception as e:
-                logger.warning(f"Could not get stats: {e}")
-                games_count_before = 0
-            finally:
-                db.close()
+                from scripts.train_model import train_model
+                from services.ai_service import reload_prediction_artifacts
 
-            logger.info("Starting model training...")
-            # Обучение TensorFlow — в отдельном потоке, чтобы не блокировать event loop.
-            loop = asyncio.get_event_loop()
-            model, scaler, team_emas = await loop.run_in_executor(None, train_model)
-
-            training_duration = time.time() - start_time
-
-            db = SessionLocal()
-            metrics_service = ModelMetricsService(db)
-
-            if model:
-                try:
-                    import numpy as np
-                    from sklearn.preprocessing import StandardScaler
-                    from scripts.train_model import load_games, preprocess_and_build_dataset
-
-                    df = load_games()
-                    if len(df) > 0:
-                        X, y, weights, team_emas_temp, game_dates = preprocess_and_build_dataset(df)
-
-                        split_idx = int(0.8 * len(X))
-                        X_train, X_val = X[:split_idx], X[split_idx:]
-                        y_train, y_val = y[:split_idx], y[split_idx:]
-
-                        scaler_temp = StandardScaler()
-                        X_train_scaled = scaler_temp.fit_transform(X_train)
-                        X_val_scaled = scaler_temp.transform(X_val)
-
-                        val_loss, val_accuracy = model.evaluate(X_val_scaled, y_val, verbose=0)
-
-                        metrics = {
-                            "validation_accuracy": float(val_accuracy),
-                            "validation_loss": float(val_loss),
-                            "training_games_count": len(X),
-                            "features_count": X.shape[1]
-                        }
-                    else:
-                        metrics = {
-                            "validation_accuracy": None,
-                            "validation_loss": None,
-                            "training_games_count": 0,
-                            "features_count": 0
-                        }
-                except Exception as e:
-                    logger.warning(f"Could not get model metrics: {e}")
-                    metrics = {
-                        "validation_accuracy": None,
-                        "validation_loss": None,
-                        "training_games_count": games_count_before,
-                        "features_count": 20
-                    }
-
-                metrics_service.save_metrics(
-                    model_version=f"v{datetime.now().strftime('%Y%m%d')}",
-                    training_games_count=metrics.get("training_games_count", 0),
-                    accuracy=metrics.get("validation_accuracy"),
-                    loss=metrics.get("validation_loss"),
-                    validation_accuracy=metrics.get("validation_accuracy"),
-                    validation_loss=metrics.get("validation_loss"),
-                    features_count=metrics.get("features_count", 20),
-                    training_duration_seconds=training_duration,
-                    status="completed"
-                )
-
-                logger.info(f"Model retrained successfully")
-                logger.info(f"Version: v{datetime.now().strftime('%Y%m%d')}")
-                logger.info(f"Training duration: {training_duration:.2f} sec")
-                if metrics.get("validation_accuracy"):
-                    logger.info(f"Validation accuracy: {metrics['validation_accuracy']:.4f}")
-            else:
-                metrics_service.save_metrics(
-                    model_version=f"v{datetime.now().strftime('%Y%m%d')}_failed",
-                    training_games_count=games_count_before,
-                    status="failed",
-                    error_message="Model training failed"
-                )
-                logger.error("Model training failed")
-
-            db.close()
-
-            try:
-                db = SessionLocal()
-                audit = AuditService(db)
-                audit.log(
-                    user_id=1,
-                    action="MODEL_RETRAIN",
-                    entity="System",
-                    details={
-                        "model_version": f"v{datetime.now().strftime('%Y%m%d')}",
-                        "training_duration": training_duration,
-                        "success": model is not None
-                    }
-                )
-                db.close()
-            except Exception as e:
-                logger.error(f"Audit logging error: {e}")
-
-            self.last_retrain_status = {
-                "success": model is not None,
-                "timestamp": datetime.now().isoformat(),
-                "model_version": f"v{datetime.now().strftime('%Y%m%d')}",
-                "training_duration": training_duration
-            }
-
-            logger.info(f"WEEKLY MODEL RETRAINING COMPLETED")
-            logger.info("=" * 60)
-
-            return {
-                "success": model is not None,
-                "model_version": f"v{datetime.now().strftime('%Y%m%d')}",
-                "training_duration": training_duration,
-                "timestamp": datetime.now().isoformat()
-            }
-
-        except Exception as e:
-            logger.error(f"MODEL RETRAINING ERROR: {e}")
-            traceback.print_exc()
-
-            try:
-                db = SessionLocal()
-                metrics_service = ModelMetricsService(db)
-                metrics_service.save_metrics(
-                    model_version=f"v{datetime.now().strftime('%Y%m%d')}_failed",
-                    status="failed",
-                    error_message=str(e)
-                )
-                db.close()
-            except:
-                pass
-
-            self.last_retrain_status = {
-                "success": False,
-                "error": str(e),
-                "timestamp": datetime.now().isoformat()
-            }
-
-            return {
-                "success": False,
-                "error": str(e),
-                "timestamp": datetime.now().isoformat()
-            }
+                model, _, _ = await asyncio.to_thread(train_model)
+                if model is None:
+                    raise RuntimeError("Training produced no model")
+                version = await asyncio.to_thread(reload_prediction_artifacts)
+                self.last_retrain_status = {
+                    "success": True, "timestamp": datetime.now(timezone.utc).isoformat(), "model_version": version,
+                }
+            except Exception:
+                logger.exception("Could not retrain the model")
+                self.last_retrain_status = {"success": False, "timestamp": datetime.now(timezone.utc).isoformat()}
+            return self.last_retrain_status
 
     # Запуск планировщика
 
@@ -273,6 +179,16 @@ class DataUpdater:
             id="daily_data_update",
             name="Daily data update",
             replace_existing=True
+        )
+
+        self.scheduler.add_job(
+            self.check_stale_import, "interval", hours=1, id="check_stale_import", replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self.send_weekly_report,
+            trigger=CronTrigger(day_of_week="mon", hour=11, timezone="UTC"),
+            id="weekly_import_report",
+            replace_existing=True,
         )
 
         self.scheduler.add_job(
@@ -301,13 +217,12 @@ class DataUpdater:
 
     def get_status(self):
         freshness = self._get_freshness()
+        retrain = self.last_retrain_status
         return {
             "last_data_update": self.last_update_status,
-            "last_model_retrain": self.last_retrain_status,
-            "next_data_update": self.scheduler.get_job("daily_data_update").next_run_time if self.scheduler.get_job(
-                "daily_data_update") else None,
-            "next_model_retrain": self.scheduler.get_job(
-                "weekly_model_retrain").next_run_time if self.scheduler.get_job("weekly_model_retrain") else None,
+            "last_model_retrain": {key: value for key, value in retrain.items() if key != "error"} if retrain else None,
+            "next_data_update": getattr(self.scheduler.get_job("daily_data_update"), "next_run_time", None),
+            "next_model_retrain": getattr(self.scheduler.get_job("weekly_model_retrain"), "next_run_time", None),
             "is_running": self.scheduler.running,
             **freshness,
         }
@@ -318,33 +233,66 @@ class DataUpdater:
         Используется freshness-панелью администратора, чтобы заметить устаревание
         данных до обращения пользователя.
         """
-        last_successful_import = None
-        if self.last_update_status and self.last_update_status.get("success"):
-            last_successful_import = self.last_update_status.get("timestamp")
-
         latest_game_date = None
         games_lag_days = None
         try:
             from sqlalchemy import text
-            db = SessionLocal()
-            row = db.execute(text("SELECT MAX(game_date) FROM game WHERE game_date IS NOT NULL")).fetchone()
-            db.close()
-            if row and row[0] is not None:
-                latest_game_date = str(row[0])
-                try:
-                    parsed = datetime.fromisoformat(str(row[0]).replace("Z", "+00:00"))
-                    if parsed.tzinfo is None:
-                        parsed = parsed.replace(tzinfo=timezone.utc)
-                    games_lag_days = max(0, (datetime.now(timezone.utc) - parsed).days)
-                except Exception:
-                    games_lag_days = None
+            with SessionLocal() as db:
+                latest = db.execute(text("""
+                    SELECT MAX(game_date) FROM game WHERE pts_home IS NOT NULL AND pts_away IS NOT NULL
+                """)).scalar()
+            if latest is not None:
+                parsed = datetime.fromisoformat(str(latest).replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                latest_game_date = parsed.isoformat()
+                games_lag_days = max(0, (datetime.now(timezone.utc) - parsed).days)
         except Exception as e:
             logger.warning(f"Freshness query failed: {e}")
 
+        if self.last_successful_import is None:
+            self._load_import_status()
+
+        import_state = "unknown"
+        if self.last_update_status and not self.last_update_status["success"]:
+            import_state = "failed"
+        elif self.last_successful_import:
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(self.last_successful_import)
+            import_state = "stale" if age.total_seconds() > 26 * 3600 else "fresh"
         return {
-            "last_successful_import": last_successful_import,
+            "import_state": import_state,
+            "last_successful_import": self.last_successful_import,
             "latest_game_date": latest_game_date,
             "games_lag_days": games_lag_days,
         }
+
+    def _load_import_status(self):
+        """Восстанавливает статус планировщика из аудита после перезапуска."""
+        from sqlalchemy import text
+
+        try:
+            with SessionLocal() as db:
+                rows = db.execute(text("""
+                    SELECT DISTINCT ON (action) id, action, details
+                    FROM audit_logs
+                    WHERE entity = 'System' AND action IN ('DATA_UPDATE', 'DATA_UPDATE_FAILED')
+                    ORDER BY action, id DESC
+                """)).all()
+            for row in sorted(rows, key=lambda item: item.id):
+                details = json.loads(row.details or "{}")
+                timestamp = details.get("timestamp")
+                if not timestamp or datetime.fromisoformat(timestamp).tzinfo is None:
+                    continue
+                success = row.action == "DATA_UPDATE"
+                if success:
+                    self.last_successful_import = timestamp
+                if not self.last_update_status or timestamp > self.last_update_status["timestamp"]:
+                    self.last_update_status = {
+                        "success": success,
+                        "timestamp": timestamp,
+                        **{key: details[key] for key in ("updated_results", "new_games", "failed") if key in details},
+                    }
+        except Exception:
+            logger.debug("Could not read previous import status", exc_info=True)
 
 data_updater = DataUpdater()

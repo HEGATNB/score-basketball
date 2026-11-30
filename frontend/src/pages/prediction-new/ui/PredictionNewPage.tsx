@@ -30,6 +30,10 @@ export const PredictionNewPage = () => {
     return { home, away };
   }, [team1Id, team2Id, teams]);
 
+  const gameId = team1Id === searchParams.get('team1') && team2Id === searchParams.get('team2')
+    ? searchParams.get('gameId')
+    : null;
+
   const handlePredict = async () => {
     if (!team1Id || !team2Id) {
       setError('Выбери обе команды.');
@@ -47,7 +51,9 @@ export const PredictionNewPage = () => {
         '/predict',
         {
           method: 'POST',
-          body: JSON.stringify({ team1Id: Number(team1Id), team2Id: Number(team2Id) }),
+          body: JSON.stringify({
+            team1Id: Number(team1Id), team2Id: Number(team2Id), ...(gameId ? { gameId } : {}),
+          }),
         },
         false,
       );
@@ -111,7 +117,7 @@ export const PredictionNewPage = () => {
             </h2>
           </div>
           <p className="lead">
-            Выбери две команды. Бэкенд рассчитает вероятность победы, ожидаемый счёт и сохранит прогноз
+            Выбери две команды. SCORE рассчитает вероятности победы и сохранит прогноз
             в твоей истории.
           </p>
         </div>
@@ -187,12 +193,6 @@ export const PredictionNewPage = () => {
                 Результат будет привязан к аккаунту: история, точность и прогресс обновятся после завершения матча.
               </p>
 
-              <div className="mt-5 flex flex-wrap gap-2">
-                <span className="tag">EMA features</span>
-                <span className="tag">DNN classifier</span>
-                <span className="tag">Калиброванная вероятность</span>
-                <span className="tag">Ожидаемый счёт</span>
-              </div>
             </div>
 
             <button

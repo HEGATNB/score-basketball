@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.orm import Session
 from datetime import datetime
+from hashlib import sha256
 from typing import Optional
 import jwt
 
@@ -23,12 +24,12 @@ async def login(
 ):
     try:
         body = await request.json()
-        print("Получен запрос на логин")
-
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="Expected a JSON object")
         identifier = body.get("identifier") or body.get("email")
         password = body.get("password")
 
-        if not identifier or not password:
+        if not isinstance(identifier, str) or not identifier.strip() or len(identifier) > 254 or not isinstance(password, str) or not password:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Email/identifier and password are required"
@@ -36,16 +37,21 @@ async def login(
         # Ограничение запросов
 
         client_ip = request.client.host if request.client else "unknown"
-        rate_key = f"login:{client_ip}:{identifier}"
-        is_allowed, remaining, reset_time = redis_service.check_rate_limit(rate_key, limit=5, period=300)
+        identifier = identifier.strip()
+        client_allowed, _, reset_time = redis_service.check_rate_limit(f"login-ip:{client_ip}", limit=45, period=300)
+        key_digest = sha256(identifier.casefold().encode()).hexdigest()
+        rate_key = f"login:{client_ip}:{key_digest}"
+        is_allowed = client_allowed
+        if client_allowed:
+            is_allowed, _, reset_time = redis_service.check_rate_limit(rate_key, limit=5, period=300)
 
         if not is_allowed:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Too many login attempts. Try again in {reset_time} seconds"
+                detail="Too many login attempts",
+                headers={"Retry-After": str(reset_time)},
             )
 
-        print(f"Попытка входа с identifier: {identifier}")
 
         service = AuthService(db)
         user = None
@@ -91,7 +97,6 @@ async def login(
                     detail="User is blocked"
                 )
 
-            print(f"Неудачная попытка входа для {identifier}")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid email/username or password",
@@ -112,7 +117,6 @@ async def login(
         token = generate_token(payload)
         redis_service.save_user_session(user["id"], token)
 
-        print(f"Токен создан для {user['email']}")
 
         try:
             audit = AuditService(db)

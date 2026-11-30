@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { Match } from '@/shared/api/client';
 import { liveApi, type LiveEvent, type LiveMatchDetails } from '@/shared/api/live';
 import { TeamLogo } from './TeamLogo';
+import { LiveFreshness } from './LiveFreshness';
 
 interface MatchLiveStatsProps {
   match: Match;
@@ -37,6 +38,7 @@ export const MatchLiveStats = ({ match }: MatchLiveStatsProps) => {
 
   useEffect(() => {
     let cancelled = false;
+    setStatus('loading');
     const run = async () => {
       const homeAbbrev = match.homeTeam?.abbrev?.toUpperCase();
       const awayAbbrev = match.awayTeam?.abbrev?.toUpperCase();
@@ -48,6 +50,7 @@ export const MatchLiveStats = ({ match }: MatchLiveStatsProps) => {
       // Try the exact day, then ±1 day to absorb timezone differences between
       // our DB (UTC ISO) and the ESPN scoreboard's "game day".
       const offsets = [0, -1, 1];
+      let feedUnavailable = false;
       try {
         for (const offset of offsets) {
           if (cancelled) return;
@@ -55,6 +58,10 @@ export const MatchLiveStats = ({ match }: MatchLiveStatsProps) => {
           if (!date) continue;
           const sb = await liveApi.scoreboard(date);
           if (cancelled) return;
+          if (sb.freshness === 'unavailable') {
+            feedUnavailable = true;
+            continue;
+          }
           const wanted = sb.events.find(
             (e) =>
               (e.home.abbrev?.toUpperCase() === homeAbbrev &&
@@ -72,7 +79,7 @@ export const MatchLiveStats = ({ match }: MatchLiveStatsProps) => {
             return;
           }
         }
-        setStatus('not-found');
+        setStatus(feedUnavailable ? 'error' : 'not-found');
       } catch {
         if (!cancelled) setStatus('error');
       }
@@ -90,6 +97,7 @@ export const MatchLiveStats = ({ match }: MatchLiveStatsProps) => {
       </div>
     );
   }
+  if (status === 'error') return <LiveFreshness data={null} status="unavailable" />;
   if (status !== 'found' || !details || !event) return null;
 
   const home = details.teams.find((t) => t.homeAway === 'home');
@@ -99,6 +107,7 @@ export const MatchLiveStats = ({ match }: MatchLiveStatsProps) => {
 
   return (
     <div className="space-y-6">
+      <LiveFreshness data={details} />
       {/* Line score (quarters) */}
       {home && away && (home.linescores?.length || away.linescores?.length) ? (
         <div className="card overflow-hidden">

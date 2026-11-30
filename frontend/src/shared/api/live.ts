@@ -30,13 +30,18 @@ export interface LiveEvent {
   away: LiveTeam;
 }
 
-export interface LiveScoreboard {
+export interface LiveFreshnessInfo {
+  source: string;
+  fetchedAt: number | null;
+  freshness: 'fresh' | 'stale' | 'unavailable';
+  season?: number;
+}
+
+export interface LiveScoreboard extends LiveFreshnessInfo {
   events: LiveEvent[];
   live: LiveEvent[];
   upcoming: LiveEvent[];
   finished: LiveEvent[];
-  fetchedAt: number | null;
-  season?: number;
   week?: number;
   error?: string;
 }
@@ -64,7 +69,7 @@ export interface LiveHighlight extends LiveVideo {
   };
 }
 
-export interface LiveMatchDetails {
+export interface LiveMatchDetails extends LiveFreshnessInfo {
   id: string;
   date: string | null;
   venue: string | null;
