@@ -31,3 +31,5 @@ beautifulsoup4==4.12.2
 # Дополнительные утилиты
 httpx==0.25.1
 aiofiles==23.2.1
+
+tzdata>=2024.1
