@@ -38,7 +38,9 @@ function formatClock(e: LiveEvent): string {
   if (e.state === 'in') return e.shortDetail || `Q${e.period ?? '?'} · ${e.clock || ''}`;
   if (e.state === 'pre') {
     try {
-      return new Date(e.date).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+      return new Date(e.date).toLocaleString('ru-RU', {
+        timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit',
+      }) + ' МСК';
     } catch {
       return 'TIP';
     }
@@ -204,7 +206,7 @@ export const MatchesPage = () => {
                 className="font-mono text-[10px] uppercase text-[var(--text-3)]"
                 style={{ letterSpacing: '0.18em' }}
               >
-                {t('matches.live.espn')}
+                {scoreboard?.source ?? 'ESPN'}
               </span>
             </div>
             <div className="grid divide-x divide-[var(--line)] sm:grid-cols-2 lg:grid-cols-3">
@@ -245,7 +247,7 @@ export const MatchesPage = () => {
                           size={28}
                         />
                         <span className="truncate text-sm font-semibold">
-                          {e.away.abbrev || '?'}
+                          {e.away.shortName || e.away.abbrev || '?'}
                         </span>
                       </div>
                       <div className="text-center">
@@ -289,7 +291,7 @@ export const MatchesPage = () => {
                           size={28}
                         />
                         <span className="truncate text-sm font-semibold">
-                          {e.home.abbrev || '?'}
+                          {e.home.shortName || e.home.abbrev || '?'}
                         </span>
                       </div>
                     </div>
