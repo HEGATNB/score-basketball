@@ -124,10 +124,11 @@ export const LivePanel = ({ refreshMs = REFRESH_MS_DEFAULT, maxRows = 4, classNa
           if (e.state === 'in') midLine = e.shortDetail || `Q${e.period ?? '?'} · ${e.clock || ''}`;
           else if (e.state === 'pre') {
             try {
-              midLine = new Date(e.date).toLocaleTimeString('ru-RU', {
+              midLine = new Date(e.date).toLocaleString('ru-RU', {
+                timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit',
                 hour: '2-digit',
                 minute: '2-digit',
-              });
+              }) + ' МСК';
             } catch {
               midLine = 'TIP';
             }
