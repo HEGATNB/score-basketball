@@ -31,9 +31,8 @@ SCORE — веб-приложение для анализа статистики
 SCORE распространяется в виде Docker-контейнеров. Оптимальный способ запуска — через Docker Compose:
 
 ```
-git clone https://github.com/HEGATNB/kyrsach-basketball.git
-cd kyrsach-basketball
-git checkout feature/hegatnb
+git clone -b feature/score-ru-fallback https://github.com/HEGATNB/score-basketball.git
+cd score-basketball
 docker compose up -d
 ```
 ## Настройка
@@ -103,7 +102,7 @@ Docker Compose по умолчанию запускает два веб-ворк
 
 | Поле ленты | Значение |
 | --- | --- |
-| `source` | Источник оперативных данных, сейчас ESPN |
+| `source` | Источник оперативных данных — ESPN или Sportradar |
 | `fetchedAt` | Unix-время в секундах, когда SCORE получил ответ. Поле CSV `fetched_at_utc` использует ISO 8601 в UTC |
 | `freshness` | `fresh` внутри срока обновления, `stale` при использовании устаревшего кеша, `unavailable` при отсутствии снимка |
 | `ttlSeconds` | 30 секунд для ленты и 60 секунд для сводки матча. Если ESPN временно недоступен, кеш используется ещё до 15 минут |
@@ -120,6 +119,8 @@ Docker Compose по умолчанию запускает два веб-ворк
 | `GET /api/model/backtest` | Сравнение методов на отложенных сезонах после публикации отчёта | Публичный |
 
 Подписанные webhook-события отправляются после сбоя импорта, при просрочке и раз в неделю по понедельникам в 11:00 UTC. Укажите `SCORE_ALERT_WEBHOOK_URL` и `SCORE_ALERT_WEBHOOK_SECRET` в секретах окружения. Получатель проверяет HMAC-SHA256 необработанного тела по `X-SCORE-Signature` и использует `X-Idempotency-Key` для дедупликации. После настройки на стенде подтвердите доставку и назначьте ответственного за реакцию. Поля экспорта и уведомлений ограничены статусами, временем и метриками.
+
+Для резервной ленты доступна [настройка Sportradar NBA v8 на русском языке](RESERVE_RU.md). Она выключена по умолчанию и не меняет импорт архива.
 
 Пилот Sportradar работает через отдельную команду. Она сохраняет исходный ответ, нормализованные ID матчей и команд, время получения и список отклонённых строк. Команда не меняет активный источник ESPN и не записывает данные в БД. [Справочник Daily Schedule](https://developer.sportradar.com/basketball/reference/nba-daily-schedule)
 
