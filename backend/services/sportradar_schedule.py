@@ -1,32 +1,57 @@
 from datetime import date, datetime, timezone
 from time import sleep
 
+import socket
 import requests
 
-SCHEDULE_URL = "https://api.sportradar.com/nba/{access}/v8/en/games/{day:%Y/%m/%d}/schedule.json"
+SCHEDULE_URL = "https://api.sportradar.com/nba/{access}/v8/{language}/games/{day:%Y/%m/%d}/schedule.json"
 
 
 class ScheduleError(RuntimeError):
     pass
 
 
-def fetch_schedule(day: date, key: str, access: str = "trial"):
+def _network_error(exc):
+    # Return only fixed descriptions. Exception text may contain proxy credentials.
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "TLS verification failed"
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return "proxy connection failed"
+    if isinstance(exc, requests.exceptions.Timeout):
+        return "request timed out"
+    current = exc
+    for _ in range(8):
+        if isinstance(current, socket.gaierror) or type(current).__name__ == "NameResolutionError":
+            return "DNS lookup failed for api.sportradar.com"
+        if current is None:
+            break
+        current = current.__cause__ or current.__context__ or getattr(current, "reason", None)
+    return "connection failed"
+
+
+def fetch_schedule(day: date, key: str, access: str = "trial", *, language="en", attempts=3):
     if access not in ("trial", "production") or not key:
         raise ScheduleError("Configure a Sportradar access level and API key")
-    url = SCHEDULE_URL.format(access=access, day=day)
-    for attempt in range(3):
+    if language not in ("ru", "en"):
+        raise ScheduleError("Unsupported schedule language")
+    url = SCHEDULE_URL.format(access=access, day=day, language=language)
+    for attempt in range(attempts):
         try:
-            response = requests.get(url, headers={"x-api-key": key}, timeout=(3, 10), allow_redirects=False)
-        except requests.RequestException:
+            response = requests.get(url, headers={"x-api-key": key}, timeout=(2, 4) if attempts == 1 else (3, 10), allow_redirects=False)
+        except requests.RequestException as exc:
+            if attempt + 1 == attempts:
+                raise ScheduleError("Sportradar: " + _network_error(exc)) from None
             response = None
         if response is not None and response.status_code == 200:
             try:
                 return response.json()
             except ValueError:
                 raise ScheduleError("Sportradar schedule is not valid JSON") from None
-        if response is not None and response.status_code != 429 and response.status_code < 500:
+        if response is not None and (
+            attempt + 1 == attempts or (response.status_code != 429 and response.status_code < 500)
+        ):
             raise ScheduleError(f"Sportradar HTTP {response.status_code}")
-        if attempt < 2:
+        if attempt + 1 < attempts:
             sleep(2 ** attempt)
     raise ScheduleError("Sportradar is temporarily unavailable")
 

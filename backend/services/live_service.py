@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+from services.reserve_board import reserve_board, russian_name
 from services.espn_provider import (
     ESPN_ARTICLE, ESPN_NEWS, ESPN_SCOREBOARD, ESPN_SUMMARY, ESPNFeedError, fetch_json,
 )
@@ -129,12 +130,18 @@ def _parse_event(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
 
 
-def get_scoreboard(date: Optional[str] = None) -> Dict[str, Any]:
+def get_scoreboard(date: Optional[str] = None, *, allow_reserve=True) -> Dict[str, Any]:
     """Возвращает счёт за сегодня (или дату YYYYMMDD) с группировкой матчей по статусу."""
     params = {"dates": date} if date else None
     ttl = 30
     fetched_at, data = _fetch_snapshot(ESPN_SCOREBOARD, params, ttl, collection="events")
     freshness = _freshness(fetched_at, ttl)
+    # A legitimate empty ESPN day is not an outage. Never merge provider IDs.
+    if allow_reserve and freshness["freshness"] != "fresh":
+        backup = reserve_board(date)
+        if backup and (backup["freshness"] == "fresh" or fetched_at is None
+                       or backup["fetchedAt"] > fetched_at):
+            return backup
     if data is None:
         return {"events": [], "live": [], "upcoming": [], "finished": [], **freshness, "error": "ESPN unavailable"}
 
@@ -142,6 +149,9 @@ def get_scoreboard(date: Optional[str] = None) -> Dict[str, Any]:
     for e in data.get("events", []):
         parsed = _parse_event(e)
         if parsed:
+            for side in ("home", "away"):
+                team = parsed[side]
+                team["shortName"] = russian_name(team.get("abbrev")) or team["shortName"]
             events.append(parsed)
 
     live = [e for e in events if e["state"] == "in"]
@@ -302,7 +312,7 @@ def get_recent_highlights(limit: int = 12) -> List[Dict[str, Any]]:
         for offset in range(0, 4):
             d = today - timedelta(days=offset)
             date_str = d.strftime("%Y%m%d")
-            sb = get_scoreboard(date=date_str)
+            sb = get_scoreboard(date=date_str, allow_reserve=False)
             for event in sb.get("finished", []) + sb.get("live", []):
                 if event["id"] in seen_event_ids:
                     continue
